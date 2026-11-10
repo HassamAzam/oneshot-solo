@@ -87,7 +87,7 @@ VPN if your GitLab sits behind one.
 git clone <this repo> ~/Documents/oneshot-solo && cd ~/Documents/oneshot-solo
 npm install
 npm run setup     # GITLAB_REPO_URL, the token, your clone, an optional test login
-npm run doctor    # everything a run needs, ending with a short probe session
+npm run doctor    # everything a run needs, ending with two short probe sessions
 npm start         # then label a ticket `Loop`
 ```
 
@@ -146,8 +146,8 @@ opens to the brief that went out and the report that came back. The header adds 
 of handoffs, the orchestrator's share of the run by weighted tokens, and guard denials.
 
 - A `~` before a count marks an estimate: that session's own transcript could not be read
-  or was incomplete. It is always the case for runs recorded before the Sessions table
-  existed.
+  or was incomplete. A run whose stream recorded no transcript paths shows estimates
+  throughout.
 - *other* is the SDK's own total minus the rows above it: context compaction and the CLI's
   small helper calls.
 - Cost is an estimate. It takes the SDK's own figure per model and splits it across the
@@ -235,9 +235,9 @@ the run's branch, never a protected one, no force push, no `git stash`), `secret
 (no reading `.env`, its backups or the token files), and `mr-gate` (the MR title and
 `[closes …]` contract, this project only, the run's branch into the base), and
 `handoff-guard` (the orchestrator can dispatch only the roster, in a blocking call; it is
-the one guard that denies when it cannot run). A project adds its own pack — ERP's lints Python and JS, checks migrations and
-briefs the session on known traps. The issue, label, merge and branch-admin GitLab tools
-are denied to the session outright; merging is conductor code.
+the one guard that denies when it cannot run). A project adds its own pack — ERP's lints
+Python and JS, checks migrations and briefs the agents that need them on known traps.
+The issue, label, merge and branch-admin GitLab tools are denied to the session outright; merging is conductor code.
 
 [docs/HOOKS.md](docs/HOOKS.md) is the full account: which guard does what, how a pack is
 declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny suite.

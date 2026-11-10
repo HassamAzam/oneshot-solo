@@ -95,7 +95,8 @@ ends `aborted`, resumable with `--ticket`; twice: exit now, resumed on the next 
 
 ## Sending a ticket back
 
-Swap `Needs Human` or `In Review` for `Loop` and the ticket carries on from its earlier run rather than starting over. The conductor copies the
+Swap `Needs Human` or `In Review` for `Loop` and the ticket carries on from its earlier run
+rather than starting over. The conductor copies the
 earlier run's artifacts into the new run: design, plan, cases, the ledger and screenshots,
 and the earlier result file under the name `<iid>-result.prev.json`, so it can never be
 read as the new run's result. It writes the ticket file again from the ticket as it is now,
@@ -145,20 +146,24 @@ Only then switch `merge.mode` back to `"auto"`.
 directory holds the two skills Solo links in. Unless you pass `--no-probe` it then runs one
 real short session built from a run's own options on Haiku, with a probe agent and one
 dispatch outside the roster, and one turn on the orchestrator's model. It spends
-subscription turns. Each line, and what a FAIL means:
+subscription turns. Each failing line, as doctor prints it, and what it means:
 
-| line | if it FAILs |
+| line | what it means |
 |---|---|
-| `probe session did not finish` | the session errored or sat silent for three minutes; the detail has the error and the CLI's stderr. Check `claude login` and the network |
-| `main thread holds only the dispatch tool` | `main thread holds tools beyond dispatch`: the tools list is not being honoured and the orchestrator could do work itself. `main thread has no dispatch tool`: it cannot hand anything off. Either way a run would be wrong: `npm install` for the pinned SDK |
-| `gitlab is the only MCP server` | another server is in the session: `strictMcpConfig` is not being honoured. A WARN that the session holds no MCP server means no GitLab token reached it, so `solo-mr` could not open the merge request |
-| `the probe agent was dispatched` | the orchestrator never handed off, or the hand-off was refused |
-| `the dispatch blocked` | the dispatch ran in the background: the guard's rewrite to a blocking call did not apply, and a run would settle before its agents finish. Run `npm run hooks:verify` |
-| `the agent ran its own tool` | an agent dispatched from the restricted main thread lost its own tools |
-| `brainstorming was preloaded into the agent` | the agent did not recite the skill file's first and last heading. Check that `.claude/skills/brainstorming` links into the plugin directory (the conductor re-composes `.claude` at boot) |
-| `a dispatch outside the roster was refused` | the allowlist or the guard let an unlisted agent through |
-| `structured result returned` | the orchestrator settled without its structured result |
-| `orchestrator model … accepted` | the configured model is not accepted: set `ONESHOT_MODEL` to one this account can use |
+| `superpowers not installed` / `superpowers dir lacks skills` | the plugin directory is missing or lacks `skills/brainstorming/SKILL.md` or `skills/writing-plans/SKILL.md`; the probes are skipped |
+| `probe session did not finish` | the session errored or did not finish within three minutes; the detail has the error and the CLI's stderr. Check `claude login` and the network |
+| `orchestrator not verified` | the probe session emitted no init frame, so nothing could be checked. Read the line above it |
+| `main thread holds tools beyond dispatch` | the tools list is not being honoured and the orchestrator could do work itself. `npm install` for the pinned SDK |
+| `main thread has no dispatch tool` | the orchestrator cannot hand anything off |
+| `MCP servers other than gitlab in the session` | `strictMcpConfig` is not being honoured. (A WARN, `the session holds no MCP server`, means no GitLab token reached it, so `solo-mr` could not open the merge request) |
+| `no dispatch came back` | the orchestrator never handed off to the probe agent, or the hand-off was refused |
+| `the dispatch ran in the background` | the guard's rewrite to a blocking call did not apply, and a run would settle before its agents finish. Run `npm run hooks:verify` |
+| `the agent's own tool did not run` | an agent dispatched from the restricted main thread lost its own tools |
+| `brainstorming preload not verified` | no heading could be read from the plugin's `brainstorming/SKILL.md`, so the preload could not be compared |
+| `brainstorming was not preloaded into the agent` | the agent did not recite the skill file's first and last heading. Check that `.claude/skills/brainstorming` links into the plugin directory (the conductor re-composes `.claude` at boot) |
+| `a dispatch outside the roster was not refused` | the allowlist or the guard let an unlisted agent through, or the probe never tried |
+| `no structured result` | the orchestrator settled without its structured result |
+| `orchestrator model <model> not accepted` | the configured model is not accepted: set `ONESHOT_MODEL` to one this account can use |
 
 If the plugin directory is not found, set `ONESHOT_SUPERPOWERS_PATH` to it (the one holding
 `skills/brainstorming/SKILL.md`).
@@ -167,9 +172,8 @@ If the plugin directory is not found, set `ONESHOT_SUPERPOWERS_PATH` to it (the 
 
 - **Tests:** `npm test` 354/354; `bash scripts/verify-hooks.sh` 191 hook cases, 0 failed;
   `npm run check` clean.
-- **The orchestrator is built and tested offline.** The orchestrator probe in `npm run doctor`
-  has not been run against this desk's subscription for this change, and no ticket has run
-  live on it.
+- **Orchestrator probe:** passed all 11 lines on this desk on 2026-11-11 (CLI 2.1.296). No
+  ticket has run live on the orchestrator yet.
 - **The first live run** is the ticket number typed into the dashboard, or
   `npm start -- --ticket <small iid>`, with `merge.mode: "manual"` until one dashboard page
   has been read end to end (*The first live run*, above).
