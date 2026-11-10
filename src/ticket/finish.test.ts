@@ -32,13 +32,34 @@ test('done + gate passed: merges, Loop→Merged, posts the merged note, journal 
   const j = readJournal(1)!; assert.equal(j.status, 'done'); assert.equal(j.merged, true); assert.equal(j.mrIid, 9); assert.ok(j.stoppedAt);
 });
 
+/** Everything written to the console while `run` is going, for the lines the conductor logs. */
+async function logged(run: () => Promise<void>): Promise<string> {
+  const write = process.stdout.write.bind(process.stdout);
+  let seen = '';
+  process.stdout.write = ((chunk: string | Uint8Array) => { seen += String(chunk); return true; }) as typeof process.stdout.write;
+  try { await run(); } finally { process.stdout.write = write; }
+  return seen;
+}
+
 test('done + manual mode: no merge, Loop→In Review, note says why', async () => {
   fresh(2); const { calls, d } = deps({ mergeMode: () => 'manual' });
-  await finish(2, 'r-1', { kind: 'done', mr, result: ok, problems: [] }, d as never);
+  const console = await logged(() => finish(2, 'r-1', { kind: 'done', mr, result: ok, problems: [] }, d as never));
   assert.ok(!calls.some(([k]) => k === 'merge'));
   assert.deepEqual(calls.find(([k]) => k === 'labels')![1], { remove: ['Loop', 'Needs Human'], add: ['In Review'] });
-  assert.match(String(calls.find(([k]) => k === 'note')![1]), /merge\.mode is manual/);
+  assert.match(String(calls.find(([k]) => k === 'note')![1]), /^Oneshot opened !9 — not merged: merge\.mode is manual — auto would have merged\n/);
+  assert.match(console, /#2 in review — !9 \(merge\.mode is manual — auto would have merged\)/);
   assert.equal(readJournal(2)!.merged, false);
+});
+
+test('done + manual mode: the note and the log carry what auto would have refused on', async () => {
+  fresh(15); const { calls, d } = deps({ mergeMode: () => 'manual' });
+  const failing = { summary: 's', cases: [{ id: 'TC2', title: 'a', verdict: 'fail' as const }] };
+  const console = await logged(() => finish(15, 'r-1', { kind: 'done', mr, result: failing, problems: ['no review is on record in the ledger — the change was not reviewed'] }, d as never));
+  assert.ok(!calls.some(([k]) => k === 'merge'));
+  const why = 'merge.mode is manual — auto would refuse: no review is on record in the ledger — the change was not reviewed';
+  assert.ok(String(calls.find(([k]) => k === 'note')![1]).startsWith(`Oneshot opened !9 — not merged: ${why}\n`));
+  assert.ok(console.includes(`#15 in review — !9 (${why})`));
+  assert.deepEqual(calls.find(([k]) => k === 'labels')![1], { remove: ['Loop', 'Needs Human'], add: ['In Review'] });
 });
 
 test('done + gate failed (a case failed): In Review with the reason; merge refused: In Review too', async () => {

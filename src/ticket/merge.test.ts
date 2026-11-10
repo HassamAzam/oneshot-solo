@@ -119,3 +119,20 @@ test('mergeGate: a finding left open holds the merge and is named', () => {
   assert.match(r.why, /^review finding\(s\) left open: \[BLOCKER\] apps\/a\.py:3/);
   assert.equal(mergeGate({ ...ok, openFindings: [] }, mr, [], 'auto').merge, true);
 });
+
+test('mergeGate under manual never merges, and says what auto would have done', () => {
+  assert.deepEqual(mergeGate(ok, mr, [], 'manual'), { merge: false, why: 'merge.mode is manual — auto would have merged' });
+  assert.deepEqual(mergeGate(ok, mr, ['MR targets master, not dev', 'MR is still marked Draft'], 'manual'),
+    { merge: false, why: 'merge.mode is manual — auto would refuse: MR targets master, not dev; MR is still marked Draft' });
+  assert.deepEqual(mergeGate({ summary: 's', cases: [{ id: 'TC2', title: 'a', verdict: 'fail' }] }, mr, [], 'manual'),
+    { merge: false, why: 'merge.mode is manual — auto would refuse: 1 case(s) failed: TC2' });
+  assert.equal(mergeGate({ summary: 's' }, mr, [], 'manual').why, 'merge.mode is manual — auto would refuse: no case recorded a pass');
+  assert.equal(mergeGate({ ...ok, openFindings: ['[BLOCKER] apps/a.py:3 — x'] }, mr, [], 'manual').why,
+    'merge.mode is manual — auto would refuse: review finding(s) left open: [BLOCKER] apps/a.py:3 — x');
+  assert.equal(mergeGate(ok, { ...mr, detailed_merge_status: 'conflict' } as never, [], 'manual').why, 'merge.mode is manual — auto would refuse: GitLab says conflict');
+  for (const mode of ['auto', 'manual'] as const) {
+    const refused = mergeGate({ ...ok, regressions: ['pre-existing flake'] }, { ...mr, description: 'no mention' } as never, [], mode);
+    assert.equal(refused.merge, false);
+    assert.match(refused.why, /regression\(s\) not listed in the MR: pre-existing flake$/);
+  }
+});

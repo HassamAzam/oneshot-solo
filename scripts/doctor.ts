@@ -390,7 +390,7 @@ async function main(): Promise<void> {
     const mode = mergeMode();
     pass(`merge ${mode}`, mode === 'auto'
       ? 'the conductor merges when the gate passes (`Loop` is the consent)'
-      : 'runs stop at the MR, labelled "' + cfg.labels.inReview + '"');
+      : `runs stop at the MR, labelled "${cfg.labels.inReview}"; the ticket note says what auto would have done`);
   } catch (err) {
     fail('config/project.json does not load', (err as Error).message);
   }
