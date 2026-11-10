@@ -53,10 +53,7 @@ export function expandPath(p: string): string {
 
 // --------------------------------------------------------------- config files
 
-/**
- * config/project.json: everything about the project that GITLAB_REPO_URL does
- * not say. The project itself is never read from here — that is gitlabRepo().
- */
+/** config/project.json `agents`: who implements each layer and who reviews which paths. */
 export interface AgentsConfig {
   /** layer → the agent that implements it */
   implement: Record<string, string>;
@@ -66,6 +63,10 @@ export interface AgentsConfig {
   review: Array<{ agent: string; paths: string[] }>;
 }
 
+/**
+ * config/project.json: everything about the project that GITLAB_REPO_URL does
+ * not say. The project itself is never read from here — that is gitlabRepo().
+ */
 export interface ProjectConfig {
   labels: { entry: string; exit: string; inReview: string; blocked: string };
   preserveLabels: string[];
@@ -168,13 +169,13 @@ export function repoIdentity(): { repo: GitlabRepo | null; error: string | null 
 
 // ------------------------------------------------------------------ session
 
-/** The model the ticket session runs on. */
-export function sessionModel(): string { return envOr('ONESHOT_MODEL', 'claude-opus-5-5'); }
+/** The model the orchestrator — the session's main thread — runs on. */
+export function sessionModel(): string { return envOr('ONESHOT_MODEL', 'claude-fable-5-1'); }
 
 /** The session's turn cap, wall-clock timeout and idle watchdog; 0 is a value, not unset. */
 export function sessionCaps(): { maxTurns: number; timeoutMin: number; idleMin: number } {
   const n = (name: string, d: number): number => { const v = Number(envOr(name, '')); return Number.isFinite(v) && envOr(name, '') !== '' ? v : d; };
-  return { maxTurns: n('ONESHOT_MAX_TURNS', 600), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
+  return { maxTurns: n('ONESHOT_MAX_TURNS', 80), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
 }
 
 /** The model Solo's own stage agents run on. */

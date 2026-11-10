@@ -24,8 +24,8 @@ test('requiredLabels lists the four labels with a reason each', async () => {
 test('sessionModel and sessionCaps read env with the documented defaults', async () => {
   delete process.env.ONESHOT_MODEL; delete process.env.ONESHOT_MAX_TURNS; delete process.env.ONESHOT_TIMEOUT_MIN; delete process.env.ONESHOT_IDLE_MIN;
   const { sessionModel, sessionCaps } = await import('./config.js');
-  assert.equal(sessionModel(), 'claude-opus-5-5');
-  assert.deepEqual(sessionCaps(), { maxTurns: 600, timeoutMin: 240, idleMin: 15 });
+  assert.equal(sessionModel(), 'claude-fable-5-1');
+  assert.deepEqual(sessionCaps(), { maxTurns: 80, timeoutMin: 240, idleMin: 15 });
   process.env.ONESHOT_MAX_TURNS = '12'; process.env.ONESHOT_IDLE_MIN = '0';
   assert.deepEqual(sessionCaps(), { maxTurns: 12, timeoutMin: 240, idleMin: 0 });
 });
