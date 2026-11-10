@@ -73,6 +73,7 @@ export async function classify(
     };
   }
   const problems = mrPostCheck(open, iid, projectConfig().branches.base);
+  problems.push(...(out.resultProblems ?? []));
   const reported = out.result?.mrIid;
   if (reported !== undefined && reported !== open.iid) {
     problems.push(`session reported !${reported} but the open MR on the branch is !${open.iid}`);

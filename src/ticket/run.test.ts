@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
-import { attemptLoop, decideClaim, leaseFor, outcomeOf, CLAIM_COOLDOWN_MS, type LeaseDeps } from './run.js';
+import {
+  attemptLoop, carryForward, decideClaim, earlierOf, isComeback, leaseFor, outcomeOf, CLAIM_COOLDOWN_MS, type AttemptPrep, type LeaseDeps,
+} from './run.js';
+import { artifactDir, artifactFiles } from '../lib/config.js';
 import { readJournal, ensureRunDirs, writeJournal, type RunJournal } from '../lib/journal.js';
 import { foldFrame, newFrameFold } from './session.js';
 
@@ -231,4 +234,63 @@ test('outcomeOf: a failed MR lookup is re-asked up to 3 times, 20 s apart, befor
   });
   assert.deepEqual(real, { kind: 'blocked', why: 'needs a schema decision' });
   assert.equal(asks3, 1);
+});
+
+const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+test('a comeback is a fresh claim on the earlier run\'s branch; a merged ticket, a resume and a first run are not', () => {
+  const earlier = { runId: 'r-old', iid: 5, branch: 'oneshot/ticket-5-x', status: 'blocked', blockedWhy: 'step 2 failed twice: could not: no such model', phases: [] } as never as RunJournal;
+  assert.equal(isComeback(earlier, false, { branch: 'oneshot/ticket-5-x' }), true);
+  assert.equal(isComeback(earlier, false, { branch: 'oneshot/ticket-5-x-mv7uyi' }), false);   // the merged path cut a run-stamped branch
+  assert.equal(isComeback(earlier, true, { branch: 'oneshot/ticket-5-x' }), false);            // a resume keeps its own run directory
+  assert.equal(isComeback(null, false, { branch: 'oneshot/ticket-5-x' }), false);
+  assert.equal(earlierOf(earlier), 'step 2 failed twice: could not: no such model');
+  assert.equal(earlierOf({ ...earlier, status: 'blocked', blockedWhy: undefined } as RunJournal), 'blocked');
+  assert.equal(earlierOf({ ...earlier, status: 'done' } as RunJournal), 'finished');
+});
+
+test('every attempt gets the ticket file rewritten, a fresh digest, and its telemetry in the journal', async () => {
+  ensureRunDirs(31);
+  writeJournal({ runId: 'r-31', iid: 31, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  const seen: string[] = [];
+  const digests: Array<string | undefined> = [];
+  const prep: AttemptPrep = {
+    writeTicket: (ctx) => { seen.push(`ticket ${ctx.iid}`); },
+    digest: () => `DIGEST ${seen.length}`,
+    telemetry: (iid, lap) => ({ orchestrator: { turns: 3 + lap, tokens: ZERO, exact: true, model: 'claude-fable-5-1' }, handoffs: [] }),
+  };
+  let n = 0;
+  await attemptLoop({ ...base, iid: 31, runId: 'r-31' } as never, async (input) => {
+    digests.push(input.digest); n += 1;
+    return (n === 1 ? out('infra', { error: 'stalled', sessionId: 's-1' }) : out('ok')) as never;
+  }, 0, prep);
+  assert.deepEqual(seen, ['ticket 31', 'ticket 31']);
+  assert.deepEqual(digests, ['DIGEST 1', 'DIGEST 2']);
+  assert.deepEqual(readJournal(31)!.phases.map((p) => p.orchestrator?.turns), [3, 4]);
+  assert.deepEqual(readJournal(31)!.phases[1]!.handoffs, []);
+});
+
+test('the default prep writes ticketBlock to <iid>-ticket.md and never fails an attempt', async () => {
+  ensureRunDirs(32);
+  writeJournal({ runId: 'r-32', iid: 32, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  await attemptLoop({ ...base, iid: 32, runId: 'r-32', ticket: { ...base.ticket, iid: 32, title: 'Invoice reminder', description: 'As a user…' } } as never, async () => out('ok') as never);
+  const text = readFileSync(artifactFiles(artifactDir(32), 32).ticket, 'utf8');
+  assert.ok(text.includes('## Ticket #32 — Invoice reminder') && text.includes('As a user…'));
+  assert.equal(readJournal(32)!.phases[0]!.orchestrator!.turns, 0);          // no transcript on disk: zeroes, not a throw
+});
+
+test('carryForward copies the archived run\'s artifacts; with nothing to copy the run starts clean', () => {
+  ensureRunDirs(33);
+  const archived = mkdtempSync(join(tmpdir(), 'solo-archived-'));
+  mkdirSync(join(archived, 'artifacts', 'screens'), { recursive: true });
+  writeFileSync(join(archived, 'artifacts', '33-design.md'), 'design');
+  writeFileSync(join(archived, 'artifacts', '33-handoffs.md'), 'ledger');
+  writeFileSync(join(archived, 'artifacts', 'screens', '01.png'), 'png');
+  assert.equal(carryForward(archived, 33), true);
+  assert.equal(readFileSync(join(artifactDir(33), '33-design.md'), 'utf8'), 'design');
+  assert.equal(readFileSync(join(artifactDir(33), '33-handoffs.md'), 'utf8'), 'ledger');
+  assert.equal(existsSync(join(artifactDir(33), 'screens', '01.png')), true);
+  assert.equal(carryForward(null, 34), false);
+  assert.equal(carryForward(mkdtempSync(join(tmpdir(), 'solo-empty-')), 34), false);        // an archive with no artifacts dir
+  assert.equal(carryForward('/nonexistent/archive', 34), false);
 });

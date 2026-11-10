@@ -71,3 +71,10 @@ test('a failed MR lookup is blocked with the lookup error, not reported as a mis
   assert.match(why, /ECONNREFUSED/);
   assert.doesNotMatch(why, /no merge request/i);
 });
+
+test('classify: what result assembly could not find is a problem that keeps the gate shut', async () => {
+  const o = await classify(out({ result: { summary: 's' }, resultProblems: ['solo-mr wrote no result file — assumptions, regressions and open findings are unknown'] }),
+    'oneshot/ticket-412-x', 412, { findOpenMr: async () => mr() });
+  assert.equal(o.kind, 'done');
+  assert.deepEqual((o as { problems: string[] }).problems, ['solo-mr wrote no result file — assumptions, regressions and open findings are unknown']);
+});
