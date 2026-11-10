@@ -64,3 +64,8 @@ test('POST /run refuses a ticket whose run is live right now', async () => {
   writeFileSync(join(RUNS, '9', 'run.json'), JSON.stringify({ runId: 'r-9', iid: 9, project: 'erp', title: 'nine', url: 'u', createdAt: 90, status: 'done', stoppedAt: 95, pid: process.pid, phases: [] }));
   assert.deepEqual(await handleRun('iid=9'), { code: 303, location: '/?queued=9' });
 });
+test('the index names the two new columns', async () => {
+  const { index } = await import('./serve.js');
+  const html = index();
+  assert.ok(html.includes('<th>Handoffs</th>') && html.includes('<th>Orch. share</th>'));
+});

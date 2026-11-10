@@ -26,19 +26,27 @@
  * attempt recorded 'ok' with zero turns becomes legible as a session that
  * worked for ninety minutes and never got to say so.
  *
- * Subagent traffic is INLINE. A frame dispatched by a Task carries the Task's
- * tool_use id in `parent_tool_use_id`, so the agent that produced a turn is
- * recoverable and every turn is attributed rather than dropped into one flat
- * stream that reads as if the session did all of it itself.
+ * Subagent traffic is INLINE. A frame dispatched by an Agent (or Task — the
+ * same tool under its older name) carries the dispatch's tool_use id in
+ * `parent_tool_use_id`, so the agent that produced a turn is recoverable and
+ * every turn is attributed rather than dropped into one flat stream that reads
+ * as if the session did all of it itself.
+ *
+ * Each attempt also gets a Sessions table: the orchestrator, every handoff and
+ * the remainder, each with its own time and four token counts (telemetry.ts).
+ * An attempt recorded before the journal carried those records is measured on
+ * demand from its tee, so an old run reads the same as a new one.
  */
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { RUNS_ARCHIVE, envOr, runDir } from './config.js';
-import { readJournalFrom, type PhaseRecord, type RunJournal } from './journal.js';
+import { RUNS_ARCHIVE, artifactFiles, envOr, runDir } from './config.js';
+import { readJournalFrom, type PhaseRecord, type RunJournal, type TokenCount } from './journal.js';
 import { log } from './log.js';
 import {
-  attemptTokens, checkpointOf, fmtDuration, fmtTokens, runSummary, type RunSummary,
+  attemptTelemetry, attemptTokens, checkpointOf, fmtDuration, fmtTokens, runSessions, runSummary,
+  type RunSummary, type SessionRow,
 } from './telemetry.js';
+import { stripHandback } from './transcript.js';
 
 /**
  * Per-string caps, applied while parsing rather than while rendering.
@@ -189,7 +197,19 @@ export interface AgentDispatch {
   durationMs: number | null;
   toolUses: number | null;
   project: boolean;
+  /** The dispatch's tool_use id — what a Sessions row joins on. */
+  toolUseId: string;
+  /** The prompt that went out. */
+  brief: string;
+  /** What came back, without the hand-back wrapper; empty until it returns. */
+  report: string;
 }
+
+/** The dispatch tool, under its current name and the one older CLIs used. */
+const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
+
+/** Text every refusal from the handoff guard hook carries, wherever the CLI places it. */
+const GUARD_MARK = 'handoff-guard';
 
 export interface TranscriptEntry {
   /**
@@ -239,6 +259,8 @@ export interface PhaseReport {
   transcript: string;
   agents: AgentDispatch[];
   entries: TranscriptEntry[];
+  /** This attempt's rows, orchestrator first; empty when the attempt was never measured. */
+  sessions: SessionRow[];
 }
 
 export interface ReportModel {
@@ -258,6 +280,11 @@ export interface ReportModel {
   artifacts: Array<{ name: string; href: string }>;
   phases: PhaseReport[];
   agentCount: number;
+  /** The run's sessions summed (telemetry.ts RunSessions), plus dispatches the guard refused. */
+  sessions: {
+    total: TokenCount; costUsd: number | null; partial: boolean; handoffs: number;
+    orchestratorShare: number | null; guardDenials: number;
+  };
   generatedAt: number;
 }
 
@@ -268,9 +295,11 @@ interface ParsedTranscript {
   results: number;
   agents: AgentDispatch[];
   entries: TranscriptEntry[];
+  /** Main-thread tool calls the handoff guard refused. */
+  guardDenials: number;
 }
 
-const EMPTY: ParsedTranscript = { attempts: 0, results: 0, agents: [], entries: [] };
+const EMPTY: ParsedTranscript = { attempts: 0, results: 0, agents: [], entries: [], guardDenials: 0 };
 
 /**
  * One line standing in for a tool's whole input.
@@ -315,7 +344,7 @@ function resultText(content: unknown): string {
  * checkpoint bar. Frames written before the tee carried `ts` simply have none.
  */
 function parseTranscript(path: string): ParsedTranscript {
-  const out: ParsedTranscript = { attempts: 0, results: 0, agents: [], entries: [] };
+  const out: ParsedTranscript = { attempts: 0, results: 0, agents: [], entries: [], guardDenials: 0 };
   const dispatchOf = new Map<string, AgentDispatch>();
   const ours = projectAgents();
   let prevTs: number | null = null;
@@ -405,7 +434,7 @@ function readFrame(
       const checkpoint = checkpointOf(name, block.input);
       if (checkpoint) out.entries.push({ kind: 'checkpoint', label: clean(checkpoint, 80), text: '', ...tag });
       out.entries.push({ kind: 'tool', label: name, text: argSummary(block.input), ...tag });
-      if (name !== 'Task') continue;
+      if (!DISPATCH_TOOLS.has(name)) continue;
       const input = (block.input ?? {}) as Record<string, unknown>;
       const dispatch: AgentDispatch = {
         agent: clean(input.subagent_type ?? 'unknown', 80) || 'unknown',
@@ -414,6 +443,9 @@ function readFrame(
         durationMs: null,
         toolUses: null,
         project: ours.has(String(input.subagent_type ?? '')),
+        toolUseId: typeof block.id === 'string' ? block.id : '',
+        brief: clean(input.prompt ?? '', TEXT_LIMIT),
+        report: '',
       };
       out.agents.push(dispatch);
       if (typeof block.id === 'string') dispatchOf.set(block.id, dispatch);
@@ -423,7 +455,10 @@ function readFrame(
     if (block.type === 'tool_result') {
       const id = String(block.tool_use_id ?? '');
       const dispatch = dispatchOf.get(id);
+      const text = resultText(block.content);
+      if (!parent && block.is_error === true && text.includes(GUARD_MARK)) out.guardDenials += 1;
       if (dispatch) {
+        dispatch.report = clean(stripHandback(text), TEXT_LIMIT);
         const meta = (frame.tool_use_result ?? {}) as Record<string, unknown>;
         dispatch.status = clean(meta.status ?? (block.is_error ? 'error' : 'completed'), 40);
         const ms = meta.totalDurationMs;
@@ -434,7 +469,7 @@ function readFrame(
       out.entries.push({
         kind: 'result',
         label: dispatch ? `${dispatch.agent} returned` : (block.is_error ? 'error' : 'result'),
-        text: clean(resultText(block.content), RESULT_LIMIT),
+        text: clean(text, RESULT_LIMIT),
         ...tag,
       });
     }
@@ -468,8 +503,7 @@ function checkpointsIn(parsed: ParsedTranscript): string[] {
  * yet; its clock runs only while the conductor holding the run is alive, so a
  * dead conductor's last attempt does not read as hours long.
  */
-function phaseFrom(rec: PhaseRecord, dir: string, file: string, live: boolean): PhaseReport {
-  const parsed = file ? readTranscript(join(dir, file)) : EMPTY;
+function phaseFrom(rec: PhaseRecord, parsed: ParsedTranscript, file: string, live: boolean, sessions: SessionRow[]): PhaseReport {
   const end = rec.endedAt ?? (live && rec.status === 'running' ? Date.now() : rec.startedAt);
   return {
     phase: rec.phase,
@@ -490,6 +524,7 @@ function phaseFrom(rec: PhaseRecord, dir: string, file: string, live: boolean): 
     transcript: file,
     agents: parsed.agents,
     entries: parsed.entries,
+    sessions,
   };
 }
 
@@ -501,8 +536,7 @@ function phaseFrom(rec: PhaseRecord, dir: string, file: string, live: boolean): 
  * the ONLY evidence the attempt ever happened. A run lifted from oneshot shows
  * its phase-named tees the same way whenever its journal lacks the record.
  */
-function orphanPhase(dir: string, file: string): PhaseReport {
-  const parsed = readTranscript(join(dir, file));
+function orphanPhase(parsed: ParsedTranscript, file: string): PhaseReport {
   const match = /^(.*)-lap(\d+)\.jsonl$/.exec(file);
   return {
     phase: match?.[1] ?? file.replace(/\.jsonl$/, ''),
@@ -523,18 +557,60 @@ function orphanPhase(dir: string, file: string): PhaseReport {
     transcript: file,
     agents: parsed.agents,
     entries: parsed.entries,
+    sessions: [],
   };
 }
 
-/** The design and plan the session wrote to the run's artifacts, linked through the dashboard. */
+/**
+ * The journal's records with their telemetry filled in. A record written before
+ * the journal carried it — or one still running — is measured from its tee now;
+ * one with no tee at all is left as it is, and gets no rows of its own.
+ */
+function measured(records: PhaseRecord[], tees: string[]): PhaseRecord[] {
+  return records.map((rec, i) => {
+    if (rec.orchestrator || !tees[i]) return rec;
+    const { orchestrator, handoffs } = attemptTelemetry(tees[i]!);
+    return { ...rec, orchestrator, handoffs };
+  });
+}
+
+/**
+ * Each attempt's Sessions rows. runSessions keys rows by lap, and a run lifted
+ * from oneshot repeats lap numbers across phases, so the records are numbered
+ * by position for the split and given their own lap back afterwards. Every
+ * string in a row came from a model or a ticket and goes through clean().
+ */
+function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; run: ReturnType<typeof runSessions> } {
+  const run = runSessions(records.map((rec, i) => ({ ...rec, lap: i })));
+  const perAttempt = records.map((rec, i) => {
+    const mine = run.rows.filter((r) => r.lap === i);
+    if (!mine.some((r) => r.kind !== 'other')) return [];
+    return mine.map((r) => ({
+      ...r, lap: rec.lap,
+      label: clean(r.label, 80), description: clean(r.description, ARG_LIMIT),
+      model: clean(r.model, 80), status: clean(r.status, 40), toolUseId: r.toolUseId === null ? null : clean(r.toolUseId, 80),
+    }));
+  });
+  return { perAttempt, run };
+}
+
+/**
+ * The files the run wrote to its artifacts, linked through the dashboard, in
+ * the order a reader follows them: ticket, repro, design, plan, cases, verify,
+ * ledger, result — then the result a ticket that came back kept from its
+ * earlier run. Only files that exist.
+ */
 function artifactLinks(dir: string, iid: number, archived: string | null): ReportModel['artifacts'] {
   const query = archived ? `?archived=${encodeURIComponent(archived)}` : '';
-  return [`${iid}-design.md`, `${iid}-plan.md`]
-    .filter((name) => existsSync(join(dir, 'artifacts', name)))
+  const root = join(dir, 'artifacts');
+  const f = artifactFiles(root, iid);
+  return [f.ticket, f.repro, f.design, f.plan, f.cases, f.verify, f.ledger, f.result, join(root, `${iid}-result.prev.json`)]
+    .filter((path) => existsSync(path))
+    .map((path) => basename(path))
     .map((name) => ({ name, href: `/artifacts/${iid}/${encodeURIComponent(name)}${query}` }));
 }
 
-function header(iid: number, j: RunJournal | null, summary: RunSummary | null): Omit<ReportModel, 'phases' | 'agentCount' | 'artifacts'> {
+function header(iid: number, j: RunJournal | null, summary: RunSummary | null): Omit<ReportModel, 'phases' | 'agentCount' | 'artifacts' | 'sessions'> {
   const title = clean(j?.title ?? '', 300);
   const mrUrl = clean(j?.mrUrl ?? '', 300);
   return {
@@ -578,13 +654,23 @@ export function buildReportModel(dir: string): ReportModel | null {
     const summary = journal ? runSummary(journal, dir, archived) : null;
 
     const unused = new Set(files);
-    const phases: PhaseReport[] = (journal?.phases ?? []).map((rec) => {
+    const records = journal?.phases ?? [];
+    const found = records.map((rec) => {
       const file = `${rec.phase}-lap${rec.lap}.jsonl`;
-      const found = unused.delete(file) ? file : '';
-      return phaseFrom(rec, transcripts, found, summary?.live ?? false);
+      return unused.delete(file) ? file : '';
+    });
+    const { perAttempt, run } = sessionRows(measured(records, found.map((f) => (f ? join(transcripts, f) : ''))));
+    const parsed: ParsedTranscript[] = [];
+    const phases: PhaseReport[] = records.map((rec, i) => {
+      const p = found[i] ? readTranscript(join(transcripts, found[i]!)) : EMPTY;
+      parsed.push(p);
+      return phaseFrom(rec, p, found[i]!, summary?.live ?? false, perAttempt[i]!);
     });
     for (const file of files) {
-      if (unused.has(file)) phases.push(orphanPhase(transcripts, file));
+      if (!unused.has(file)) continue;
+      const p = readTranscript(join(transcripts, file));
+      parsed.push(p);
+      phases.push(orphanPhase(p, file));
     }
 
     return {
@@ -592,6 +678,11 @@ export function buildReportModel(dir: string): ReportModel | null {
       artifacts: artifactLinks(dir, iid, archived),
       phases,
       agentCount: phases.reduce((n, p) => n + p.agents.length, 0),
+      sessions: {
+        total: run.total, costUsd: run.costUsd, partial: run.partial, handoffs: run.handoffs,
+        orchestratorShare: run.orchestratorShare,
+        guardDenials: parsed.reduce((n, p) => n + p.guardDenials, 0),
+      },
     };
   } catch (err) {
     log.warn(`report: could not build the model for ${dir}`, { error: (err as Error).message });
@@ -685,6 +776,18 @@ pre{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;
 .bar.compaction{background:#fbf3e2;border-top:1px dashed #e2c58a;border-bottom:1px dashed #e2c58a;color:#7a5606}
 .bar .k{color:inherit;opacity:.75}
 .bar .at{margin-left:auto;color:#6b7480;font-variant-numeric:tabular-nums}
+h3{margin:0 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#6b7480;font-weight:600}
+table.sessions{margin-bottom:14px}
+.sessions th,.sessions td{padding:5px 8px;font-size:12.5px;background:#fff}
+.sessions th{white-space:nowrap}
+tr.srow{cursor:pointer}
+tr.srow:hover td{background:#f2f6fb}
+tr.srow.open td{background:#eef4fc}
+tr.stotal td{font-weight:600;border-top:1px solid #cfd6de;background:#f4f6f8}
+.sessions td.approx{color:#7a5606}
+.sessions .sub{color:#6b7480;font-weight:400}
+.handoff{padding:8px 12px}
+.handoff .e{padding:5px 0}
 button.more{margin-top:4px;border:1px solid #cfd6de;background:#fff;border-radius:4px;
  padding:1px 8px;font-size:11px;cursor:pointer;color:#3c444d}
 `;
@@ -764,6 +867,86 @@ function bar(e){
   if(e.ts)d.appendChild(el('span','at',clock(e.ts)));
   return d;
 }
+function tokenCells(row,r){
+  ['input','output','cacheRead','cacheWrite'].forEach(function(key){
+    if(!r.tokens){cell(row,'num','—');return;}
+    var td=cell(row,'num'+(r.exact?'':' approx'),(r.exact?'':'~')+k(r.tokens[key]));
+    if(!r.exact)td.title='this session\u2019s transcript could not be read: counted from the tee, short on output';
+  });
+}
+function money(v){return v==null?'—':'$'+v.toFixed(2);}
+function orDash(v){return v==null?'—':String(v);}
+var SESSION_COLS=['#','session','model','started','time','turns','tools','in','out','cache read','cache write','est. $','status'];
+function handoffDetail(a){
+  var box=el('div','handoff');
+  [['brief',a.brief],['report',a.report]].forEach(function(pair){
+    var d=el('div','e');
+    d.appendChild(el('span','k',pair[0]));
+    d.appendChild(pair[1]?body({kind:'text',text:pair[1]}):el('span','none','none'));
+    box.appendChild(d);
+  });
+  return box;
+}
+function sessionRow(tb,r,p){
+  var row=el('tr',r.kind==='handoff'?'srow':null);
+  cell(row,'num',r.n==null?'':String(r.n));
+  var who=cell(row,'phase',r.label);
+  if(r.description)who.appendChild(el('span','sub',' — '+r.description));
+  if(r.kind==='other'&&!r.tokens)who.title='no result frame for this chain: the remainder is unknown';
+  cell(row,'mono',r.model||'—');
+  cell(row,null,r.startedAt?clock(r.startedAt):'—');
+  cell(row,'num',r.durationMs==null?'—':(dur(r.durationMs)||'0s'));
+  cell(row,'num',orDash(r.turns));
+  cell(row,'num',orDash(r.toolUses));
+  tokenCells(row,r);
+  cell(row,'num',money(r.costUsd));
+  var st=cell(row,null,'');
+  if(r.status)st.appendChild(el('span','pill '+r.status,r.status));
+  tb.appendChild(row);
+  if(r.kind!=='handoff')return;
+  var a=p.agents.filter(function(x){return x.toolUseId===r.toolUseId;})[0];
+  var more=el('tr','hidden');
+  var host=cell(more,null,'');
+  host.colSpan=SESSION_COLS.length;
+  if(a)host.appendChild(handoffDetail(a));else host.appendChild(el('div','handoff none','No brief or report in the transcript.'));
+  row.addEventListener('click',function(){more.classList.toggle('hidden');row.classList.toggle('open');});
+  tb.appendChild(more);
+}
+function totalRow(tb,p){
+  var t={input:0,output:0,cacheRead:0,cacheWrite:0};
+  var exact=true,cost=null,turnsSum=0;
+  p.sessions.forEach(function(r){
+    if(!r.tokens||!r.exact)exact=false;
+    if(r.tokens)Object.keys(t).forEach(function(key){t[key]+=r.tokens[key];});
+    if(r.costUsd!=null)cost=(cost||0)+r.costUsd;
+    if(r.turns)turnsSum+=r.turns;
+  });
+  var row=el('tr','stotal');
+  cell(row,null,'');
+  cell(row,null,'total');
+  cell(row,null,'');
+  cell(row,null,p.startedAt?clock(p.startedAt):'—');
+  cell(row,'num',dur(p.durationMs)||'—');
+  cell(row,'num',String(turnsSum));
+  cell(row,null,'');
+  tokenCells(row,{tokens:t,exact:exact});
+  cell(row,'num',money(cost));
+  cell(row,null,'');
+  tb.appendChild(row);
+}
+function sessions(box,p){
+  box.appendChild(el('h3',null,'Sessions'));
+  if(!p.sessions.length){box.appendChild(el('div','none','No sessions recorded for this attempt.'));return;}
+  var t=el('table','sessions');
+  var head=el('tr');
+  SESSION_COLS.forEach(function(c){head.appendChild(el('th',null,c));});
+  t.appendChild(head);
+  var tb=el('tbody');
+  p.sessions.forEach(function(r){sessionRow(tb,r,p);});
+  totalRow(tb,p);
+  t.appendChild(tb);
+  box.appendChild(t);
+}
 function turns(box,p){
   if(!p.entries.length){box.appendChild(el('div','none','No transcript for this attempt.'));return;}
   p.entries.forEach(function(e){
@@ -798,6 +981,7 @@ D.phases.forEach(function(p){
     if(!built){
       built=true;
       var pad=el('div','pad');
+      sessions(pad,p);
       chips(pad,p);
       turns(pad,p);
       host.appendChild(pad);
@@ -823,9 +1007,14 @@ function headerHtml(m: ReportModel): string {
     bits.push(`<span><b>${fmtDuration(s.durationMs)}</b> wall clock</span>`);
     bits.push(`<span><b>${s.attempts}</b> attempt${s.attempts === 1 ? '' : 's'}</span>`);
     bits.push(`<span><b>${s.turns}</b> turns</span>`);
-    bits.push(`<span><b>${fmtTokens(s.tokens)}</b> tokens <span class="est">est.</span></span>`);
+    const partial = m.sessions.partial ? ' <span class="est">partial</span>' : '';
+    bits.push(`<span><b>${fmtTokens(s.tokens)}</b> tokens <span class="est">est.</span>${partial}</span>`);
     bits.push(`<span><b>$${s.costUsd.toFixed(2)}</b> <span class="est">est.</span></span>`);
   }
+  const share = m.sessions.orchestratorShare;
+  bits.push(`<span><b>${m.sessions.handoffs}</b> handoffs</span>`);
+  if (share !== null) bits.push(`<span>orchestrator share <b>${Math.round(share * 100)}%</b></span>`);
+  bits.push(`<span>guard denials <b>${m.sessions.guardDenials}</b></span>`);
   if (m.mrUrl) bits.push(`<span><a href="${escapeHtml(m.mrUrl)}">MR !${m.mrIid ?? ''}</a></span>`);
   bits.push(`<span>merged <b>${m.merged ? 'yes' : 'no'}</b></span>`);
   for (const a of m.artifacts) bits.push(`<span><a href="${escapeHtml(a.href)}">${escapeHtml(a.name)}</a></span>`);

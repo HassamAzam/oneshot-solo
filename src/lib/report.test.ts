@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './test-project-env.js';
 import './test-scratch-home.js';
@@ -99,4 +100,62 @@ test('report entries carry elapsed from ts and a checkpoint row for a Skill tool
   const compaction = p.entries.find((e) => e.kind === 'compaction');
   assert.deepEqual({ label: compaction?.label, text: compaction?.text }, { label: 'context compacted', text: '150000 tokens' });
   assert.deepEqual(p.checkpoints, ['superpowers:brainstorming', 'mr-opened']);
+});
+
+test('the run page model: a Sessions table per attempt, each handoff with its brief and report', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'solo-report-'));
+  mkdirSync(join(dir, 'transcripts'), { recursive: true }); mkdirSync(join(dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(dir, 'artifacts', '412-handoffs.md'), 'ledger');
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ runId: 'r-1', iid: 412, project: 'p', title: 'Invoice reminder', url: 'u', createdAt: 1000, status: 'done', stoppedAt: 8000,
+    phases: [{ phase: 'ticket', lap: 0, status: 'ok', startedAt: 1000, endedAt: 7000, model: 'claude-fable-5-1', turns: 2, costUsd: 0.6,
+      modelUsage: { 'claude-fable-5-1': { inputTokens: 4, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.5 }, 'claude-sonnet-5-5': { inputTokens: 2, outputTokens: 8, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.1 } } }] }));
+  const L = (o: unknown) => JSON.stringify(o);
+  writeFileSync(join(dir, 'transcripts', 'ticket-lap0.jsonl'), [
+    L({ ts: 1000, type: 'system', subtype: 'init', session_id: 's1', model: 'claude-fable-5-1' }),
+    L({ ts: 2000, type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: 'claude-fable-5-1', usage: { input_tokens: 2, output_tokens: 10 },
+      content: [{ type: 'tool_use', id: 'tu1', name: 'Agent', input: { subagent_type: 'backend-agent', description: 'step 1', prompt: 'Do: plan step 1' } },
+                { type: 'tool_use', id: 'tu2', name: 'Task', input: { subagent_type: 'general-purpose', description: 'stray', prompt: 'x' } }] } }),
+    L({ ts: 2100, type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'tu1', task_type: 'local_agent', subagent_type: 'backend-agent' }),
+    L({ ts: 2200, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu2', is_error: true, content: "handoff-guard: 'general-purpose' is not on this run's roster. Dispatch one of: solo-design." }] } }),
+    L({ ts: 2500, type: 'assistant', parent_tool_use_id: 'tu1', agent_id: 'a1', subagent_type: 'backend-agent', message: { id: 'x1', model: 'claude-sonnet-5-5', usage: { input_tokens: 2, output_tokens: 8 }, content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'ls' } }] } }),
+    L({ ts: 5100, type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'tu1', status: 'completed', usage: { total_tokens: 900, tool_uses: 1, duration_ms: 2900 } }),
+    L({ ts: 5200, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: '[Subagent hand-back] wrapper. The report follows:\n  commit: abc step 1\nagentId: a1\n<usage>subagent_tokens: 900</usage>' }] }] }, tool_use_result: { status: 'completed', totalDurationMs: 2900, totalToolUseCount: 1 } }),
+    L({ ts: 6000, type: 'assistant', parent_tool_use_id: null, message: { id: 'm2', model: 'claude-fable-5-1', usage: { input_tokens: 2, output_tokens: 10 }, content: [{ type: 'text', text: 'done' }] } }),
+    L({ ts: 7000, type: 'result', subtype: 'success', session_id: 's1', num_turns: 2 }),
+  ].join('\n') + '\n');
+
+  const m = buildReportModel(dir)!;
+  const p = m.phases[0]!;
+  assert.deepEqual(p.sessions.map((r) => [r.kind, r.label]), [['orchestrator', 'orchestrator'], ['handoff', 'backend-agent'], ['handoff', 'general-purpose'], ['other', 'other']]);
+  assert.equal(p.sessions[1]!.durationMs, 2900);
+  assert.equal(p.sessions[1]!.exact, false);                       // no transcript files in this fixture: an estimate, and marked
+  const d = p.agents.find((a) => a.agent === 'backend-agent')!;
+  assert.equal(d.toolUseId, 'tu1'); assert.equal(d.brief, 'Do: plan step 1'); assert.equal(d.report, 'commit: abc step 1');
+  assert.ok(p.agents.some((a) => a.agent === 'general-purpose'), 'the dispatch tool is recognised under both names');
+  assert.equal(m.sessions.handoffs, 2); assert.equal(m.sessions.guardDenials, 1);
+  assert.ok(m.artifacts.some((a) => a.name === '412-handoffs.md'));
+  const html = renderHtml(m);
+  for (const s of ['Sessions', 'cache read', 'cache write', 'est.', 'orchestrator share', 'guard denials']) assert.ok(html.includes(s), s);
+});
+
+test('an attempt with no tee renders with an empty Sessions table; a guard refusal counts wherever its name sits', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'solo-report-'));
+  runFixture(dir, 413, [
+    init,
+    line({ ts: 2000, type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 1, output_tokens: 1 },
+      content: [{ type: 'tool_use', id: 'tu1', name: 'Agent', input: { subagent_type: 'backend-agent', description: 'd', prompt: 'p' } }] } }),
+    line({ ts: 2100, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true,
+      content: 'PreToolUse:Agent hook error: the guard could not run, so hooks/handoff-guard.cjs refused the dispatch' }] } }),
+    result,
+  ]);
+  const journal = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as { phases: Array<Record<string, unknown>> };
+  journal.phases.push({ phase: 'ticket', lap: 1, status: 'failed', startedAt: 62000, endedAt: 63000, resumed: false,
+    modelUsage: { 'claude-opus-5-5': { inputTokens: 3, outputTokens: 2, costUSD: 0.1 } } });
+  writeFileSync(join(dir, 'run.json'), JSON.stringify(journal));
+
+  const m = buildReportModel(dir)!;
+  assert.equal(m.phases[0]!.sessions[0]!.kind, 'orchestrator', 'an attempt recorded without telemetry is measured from its tee');
+  assert.deepEqual(m.phases[1]!.sessions, [], 'no tee: no rows of its own');
+  assert.equal(m.sessions.guardDenials, 1);
+  assert.match(renderHtml(m), /guard denials <b>1<\/b>/);
 });
