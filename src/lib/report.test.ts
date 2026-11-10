@@ -132,7 +132,7 @@ test('the run page model: a Sessions table per attempt, each handoff with its br
   const d = p.agents.find((a) => a.agent === 'backend-agent')!;
   assert.equal(d.toolUseId, 'tu1'); assert.equal(d.brief, 'Do: plan step 1'); assert.equal(d.report, 'commit: abc step 1');
   assert.ok(p.agents.some((a) => a.agent === 'general-purpose'), 'the dispatch tool is recognised under both names');
-  assert.equal(m.sessions.handoffs, 2); assert.equal(m.sessions.guardDenials, 1);
+  assert.equal(m.sessions.handoffs, 2); assert.equal(m.sessions.guardDenials, 1, 'only a refused dispatch counts, not another tool error that names the guard');
   assert.ok(m.artifacts.some((a) => a.name === '412-handoffs.md'));
   const html = renderHtml(m);
   for (const s of ['Sessions', 'cache read', 'cache write', 'est.', 'orchestrator share', 'guard denials']) assert.ok(html.includes(s), s);
@@ -146,6 +146,10 @@ test('an attempt with no tee renders with an empty Sessions table; a guard refus
       content: [{ type: 'tool_use', id: 'tu1', name: 'Agent', input: { subagent_type: 'backend-agent', description: 'd', prompt: 'p' } }] } }),
     line({ ts: 2100, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true,
       content: 'PreToolUse:Agent hook error: the guard could not run, so hooks/handoff-guard.cjs refused the dispatch' }] } }),
+    line({ ts: 2200, type: 'assistant', parent_tool_use_id: null, message: { id: 'm2', model: 'claude-opus-5-5', usage: { input_tokens: 1, output_tokens: 1 },
+      content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'cat hooks/handoff-guard.cjs' } }] } }),
+    line({ ts: 2300, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'b1', is_error: true,
+      content: 'cat: hooks/handoff-guard.cjs: No such file or directory' }] } }),
     result,
   ]);
   const journal = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as { phases: Array<Record<string, unknown>> };
@@ -156,6 +160,15 @@ test('an attempt with no tee renders with an empty Sessions table; a guard refus
   const m = buildReportModel(dir)!;
   assert.equal(m.phases[0]!.sessions[0]!.kind, 'orchestrator', 'an attempt recorded without telemetry is measured from its tee');
   assert.deepEqual(m.phases[1]!.sessions, [], 'no tee: no rows of its own');
-  assert.equal(m.sessions.guardDenials, 1);
+  assert.equal(m.sessions.guardDenials, 1, 'only a refused dispatch counts, not another tool error that names the guard');
   assert.match(renderHtml(m), /guard denials <b>1<\/b>/);
+});
+
+test('the artifact links follow the reading order and include the earlier run\'s result', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'solo-report-'));
+  runFixture(dir, 414, [init, result]);
+  const names = ['414-result.prev.json', '414-result.json', '414-handoffs.md', '414-verify.md', 'cases.json', '414-plan.md', '414-design.md', '414-repro.md', '414-ticket.md'];
+  for (const name of names) writeFileSync(join(dir, 'artifacts', name), 'x');
+  assert.deepEqual(buildReportModel(dir)!.artifacts.map((a) => a.name),
+    ['414-ticket.md', '414-repro.md', '414-design.md', '414-plan.md', 'cases.json', '414-verify.md', '414-handoffs.md', '414-result.json', '414-result.prev.json']);
 });

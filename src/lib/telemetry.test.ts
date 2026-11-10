@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { sessionStats, mergeUsage, runSummary, attemptTokens, attemptTelemetry, runSessions, transcriptUsage, weighted } from './telemetry.js';
@@ -294,4 +294,26 @@ test('runSessions: two separate chains are summed, each with its own remainder',
   assert.deepEqual(s.total, { input: 1018, output: 620, cacheRead: 5130, cacheWrite: 5940 });
   assert.ok(Math.abs(s.costUsd! - 0.801) < 1e-9);
   assert.deepEqual(s.rows.filter((r) => r.kind === 'other').map((r) => r.lap), [0, 1]);
+});
+
+test('runSessions: the remainder is exact only when every row it is derived from is', () => {
+  const inexact = runSessions([rec(0, { modelUsage: MODEL_USAGE, costUsd: 0.601, orchestrator: ORCH, handoffs: [{ ...HANDOFF, exact: false }] })] as never);
+  assert.equal(inexact.rows.find((r) => r.kind === 'other')!.exact, false);
+  const exact = runSessions([rec(0, { modelUsage: MODEL_USAGE, costUsd: 0.601, orchestrator: ORCH, handoffs: [HANDOFF] })] as never);
+  assert.equal(exact.rows.find((r) => r.kind === 'other')!.exact, true);
+});
+
+test('runSummary measures a running run\'s unrecorded attempt from its tee; a finished run reads the journal alone', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'solo-live-'));
+  mkdirSync(join(dir, 'transcripts'));
+  writeFileSync(join(dir, 'transcripts', 'ticket-lap0.jsonl'), [
+    line({ ts: 2000, type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: 'claude-fable-5-1', usage: usage(2, 8, 0, 0),
+      content: [{ type: 'tool_use', id: 'tu1', name: 'Agent', input: { subagent_type: 'backend-agent', description: 'step 1', prompt: 'p' } }] } }),
+  ].join('\n') + '\n');
+  const j = { runId: 'r-1', iid: 7, project: 'erp', title: 'T', url: 'u', createdAt: 1000, status: 'running' as const, pid: process.pid,
+    phases: [{ phase: 'ticket' as const, lap: 0, status: 'running' as const, startedAt: 1000 }] };
+  const live = runSummary(j, dir);
+  assert.equal(live.handoffs, 1);
+  assert.equal(live.tokens, 10);
+  assert.equal(runSummary({ ...j, status: 'done' as const, stoppedAt: 3000 }, dir).handoffs, 0);
 });

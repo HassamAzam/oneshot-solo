@@ -485,7 +485,8 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
     if (entries) {
       const chainTotal = entries.reduce((t, [, u]) => addTokens(t, modelTokens(u)), zeroTokens());
       other.tokens = subtractFloored(chainTotal, used);
-      other.exact = true;
+      // A row counted from the tee is short on output, so what is left over is overstated by the same amount.
+      other.exact = chainRows.every((r) => r.exact);
       splitCost(entries, chainRows, other);
       total = addTokens(total, chainTotal);
       if (costUsd !== null) costUsd += typeof last.costUsd === 'number' ? count(last.costUsd) : entries.reduce((n, [, u]) => n + count(u.costUSD), 0);
@@ -505,6 +506,14 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
       ? orchestratorRows.reduce((n, r) => n + weighted(r.tokens ?? zeroTokens()), 0) / weightedTotal
       : null,
   };
+}
+
+/** An attempt with its telemetry measured from its tee when the journal has none yet and the tee exists. */
+function measuredLive(p: PhaseRecord, dir: string): PhaseRecord {
+  if (p.orchestrator) return p;
+  const tee = join(dir, 'transcripts', `${p.phase}-lap${p.lap}.jsonl`);
+  if (!existsSync(tee)) return p;
+  return { ...p, ...attemptTelemetry(tee) };
 }
 
 export interface RunSummary {
@@ -547,11 +556,12 @@ function runCost(phases: PhaseRecord[]): number {
  * died before it recorded anything stops at the last moment the journal saw it
  * — the latest attempt start, else its creation — rather than growing forever.
  *
- * `dir` is accepted so a later version can fall back to sessionStats() when the
- * journal lacks `modelUsage`; v1 reads the journal only.
+ * A finished run is read from the journal alone. While the run is `running`,
+ * an attempt the journal has no telemetry for yet is measured from its tee
+ * under `dir`, so the index and `npm run status` move while the run does.
  */
 export function runSummary(j: RunJournal, dir: string, archived: string | null = null): RunSummary {
-  const phases = j.phases ?? [];
+  const phases = j.status === 'running' ? (j.phases ?? []).map((p) => measuredLive(p, dir)) : j.phases ?? [];
   const live = (j.status === 'running' || j.status === 'claimed') && pidAlive(j.pid);
   const lastEnd = phases.reduce((m, p) => Math.max(m, p.endedAt ?? 0), 0);
   const lastSeen = phases.reduce((m, p) => Math.max(m, p.startedAt ?? 0), j.createdAt);

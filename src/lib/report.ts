@@ -456,7 +456,8 @@ function readFrame(
       const id = String(block.tool_use_id ?? '');
       const dispatch = dispatchOf.get(id);
       const text = resultText(block.content);
-      if (!parent && block.is_error === true && text.includes(GUARD_MARK)) out.guardDenials += 1;
+      // The guard is a PreToolUse hook on the dispatch tool: only a dispatch's refusal is its denial.
+      if (dispatch && !parent && block.is_error === true && text.includes(GUARD_MARK)) out.guardDenials += 1;
       if (dispatch) {
         dispatch.report = clean(stripHandback(text), TEXT_LIMIT);
         const meta = (frame.tool_use_result ?? {}) as Record<string, unknown>;
@@ -867,11 +868,14 @@ function bar(e){
   if(e.ts)d.appendChild(el('span','at',clock(e.ts)));
   return d;
 }
-function tokenCells(row,r){
+var INEXACT_SESSION='this session\u2019s transcript could not be read: counted from the tee, short on output';
+var INEXACT_TOTAL='the sum includes an estimate or an unknown part';
+function marked(td,why){td.classList.add('approx');td.textContent='~'+td.textContent;td.title=why;return td;}
+function tokenCells(row,r,why){
   ['input','output','cacheRead','cacheWrite'].forEach(function(key){
     if(!r.tokens){cell(row,'num','—');return;}
-    var td=cell(row,'num'+(r.exact?'':' approx'),(r.exact?'':'~')+k(r.tokens[key]));
-    if(!r.exact)td.title='this session\u2019s transcript could not be read: counted from the tee, short on output';
+    var td=cell(row,'num',k(r.tokens[key]));
+    if(!r.exact)marked(td,why||INEXACT_SESSION);
   });
 }
 function money(v){return v==null?'—':'$'+v.toFixed(2);}
@@ -914,11 +918,11 @@ function sessionRow(tb,r,p){
 }
 function totalRow(tb,p){
   var t={input:0,output:0,cacheRead:0,cacheWrite:0};
-  var exact=true,cost=null,turnsSum=0;
+  var exact=true,cost=null,costKnown=true,turnsSum=0;
   p.sessions.forEach(function(r){
     if(!r.tokens||!r.exact)exact=false;
     if(r.tokens)Object.keys(t).forEach(function(key){t[key]+=r.tokens[key];});
-    if(r.costUsd!=null)cost=(cost||0)+r.costUsd;
+    if(r.costUsd!=null)cost=(cost||0)+r.costUsd;else costKnown=false;
     if(r.turns)turnsSum+=r.turns;
   });
   var row=el('tr','stotal');
@@ -929,8 +933,9 @@ function totalRow(tb,p){
   cell(row,'num',dur(p.durationMs)||'—');
   cell(row,'num',String(turnsSum));
   cell(row,null,'');
-  tokenCells(row,{tokens:t,exact:exact});
-  cell(row,'num',money(cost));
+  tokenCells(row,{tokens:t,exact:exact},INEXACT_TOTAL);
+  var c=cell(row,'num',money(cost));
+  if(cost!=null&&!costKnown)marked(c,INEXACT_TOTAL);
   cell(row,null,'');
   tb.appendChild(row);
 }
