@@ -26,6 +26,14 @@
  * gaps, and a name that appears on both sides is a signal to delete ours, not
  * to shadow theirs.
  *
+ * A third source tops that up: the two superpowers skills Solo's agents preload,
+ * `brainstorming` and `writing-plans`, linked in from the installed plugin's
+ * `skills/` directory. The plugin itself is not loaded into the session — its
+ * SessionStart intro would land in the orchestrator's context on every turn and
+ * tell it to reach for skills it does not have — so these two arrive as ordinary
+ * project skills, under their bare names, and nothing else from the plugin does.
+ * The context repo still wins a name collision, as it does against ours.
+ *
  * `settings.json` is deliberately not linked. It carries the context repo's own
  * hook wiring and permission set; Oneshot supplies its guards through the SDK's
  * `hooks` option so they travel with this repo and apply at every cwd. A
@@ -36,7 +44,7 @@ import {
   existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { ROOT, SKILLS_ROOT } from './config.js';
+import { ROOT, SKILLS_ROOT, superpowersPath } from './config.js';
 import { log } from './log.js';
 
 /**
@@ -79,6 +87,9 @@ const EXCLUDED_SKILLS = new Map<string, string>([
  * and nobody is watching a Solo session to give it.
  */
 const EXCLUDED_AGENTS = new Set(['planner-agent', 'orchestrator-agent']);
+
+/** The only skills taken from the superpowers plugin — the ones agents preload by name. */
+const PLUGIN_SKILLS = ['brainstorming', 'writing-plans'] as const;
 
 function isSymlink(path: string): boolean {
   try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
@@ -175,6 +186,23 @@ function linkSkills(from: string, into: string, claimed: Set<string>): void {
 }
 
 /**
+ * Link each PLUGIN_SKILLS directory that exists under `pluginSkills`. A name the
+ * context repo (or this repo) already claimed keeps its copy and is warned about.
+ */
+function linkPluginSkills(pluginSkills: string, into: string, claimed: Set<string>): void {
+  for (const name of PLUGIN_SKILLS) {
+    const src = join(pluginSkills, name);
+    if (!isDirectory(src)) continue;
+    if (claimed.has(name)) {
+      log.warn(`plugin skill ${name} shadowed by an earlier source`, { src });
+      continue;
+    }
+    claimed.add(name);
+    relink(join(into, name), src);
+  }
+}
+
+/**
  * Build (or repair) `<repoRoot>/.claude` and report what it seeded.
  *
  * Returns repo-relative paths so the caller can keep them out of `git status`;
@@ -214,6 +242,8 @@ export function ensureClaudeDir(repoRoot: string): string[] {
     const claimed = new Set<string>();
     linkSkills(contextSkills, skills, claimed);
     linkSkills(oneshotSkills, skills, claimed);
+    const plugin = superpowersPath();
+    if (plugin) linkPluginSkills(join(plugin, 'skills'), skills, claimed);
     return ['.claude'];
   } catch (err) {
     // A phase without skills still runs; a conductor that cannot boot does not.
@@ -243,6 +273,8 @@ export function assertComposed(repoRoot: string): string[] {
   const skills = join(repoRoot, '.claude', 'skills');
   if (!isDirectory(skills)) return ['.claude/skills'];
   const ours = new Set([join(SKILLS_ROOT, 'skills'), join(ROOT, 'skills')]);
+  const plugin = superpowersPath();
+  if (plugin) ours.add(join(plugin, 'skills'));
   const foreign: string[] = [];
   for (const name of readdirSync(skills)) {
     if (name.startsWith('.')) continue;
