@@ -6,6 +6,16 @@
   "merge": { "mode": "auto" },
   "bugReproduction": true,
   "hookPack": "erp",
+  "agents": {
+    "implement": { "backend": "backend-agent", "frontend": "frontend-agent" },
+    "layers":    { "backend": ["apps/**", "common/**", "hrdb/**"], "frontend": ["frontend/**"] },
+    "review": [
+      { "agent": "backend-reviewer-agent",       "paths": ["apps/**", "common/**", "hrdb/**"] },
+      { "agent": "frontend-reviewer-agent",      "paths": ["frontend/src/**"] },
+      { "agent": "accessibility-reviewer-agent", "paths": ["frontend/src/components/**"] },
+      { "agent": "spec-conformance-agent",       "paths": ["**"] }
+    ]
+  },
   "seed": {
     "links": ["venv", "node_modules", "staticfiles"],
     "copies": ["hrdb/local_settings.py", "frontend/src/constants/config.js"]

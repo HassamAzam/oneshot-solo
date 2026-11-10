@@ -8,7 +8,7 @@ import './test-project-env.js';
 test('projectConfig parses the Solo shape and nothing else', async () => {
   const { projectConfig } = await import('./config.js');
   const cfg = projectConfig();
-  assert.deepEqual(Object.keys(cfg).sort(), ['branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
+  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
   assert.equal(cfg.labels.entry, 'Loop');
   assert.equal(cfg.labels.inReview, 'In Review');
   assert.equal(cfg.merge.mode, 'auto');
@@ -77,4 +77,33 @@ test('mergeMode reads project.json and ONESHOT_MERGE overrides it', async () => 
   assert.equal(mergeMode(), 'auto');
   process.env.ONESHOT_MERGE = 'manual';
   assert.equal(mergeMode(), 'manual');
+});
+
+test('stage agents default to opus; ONESHOT_STAGE_MODEL overrides', async () => {
+  const { stageModel } = await import('./config.js');
+  const saved = process.env.ONESHOT_STAGE_MODEL;
+  delete process.env.ONESHOT_STAGE_MODEL;
+  assert.equal(stageModel(), 'opus');
+  process.env.ONESHOT_STAGE_MODEL = 'sonnet';
+  assert.equal(stageModel(), 'sonnet');
+  if (saved === undefined) delete process.env.ONESHOT_STAGE_MODEL; else process.env.ONESHOT_STAGE_MODEL = saved;
+});
+
+test('project.json carries the agents block: implement map, layers in order, review table', async () => {
+  const { projectConfig } = await import('./config.js');
+  const a = projectConfig().agents;
+  assert.deepEqual(a.implement, { backend: 'backend-agent', frontend: 'frontend-agent' });
+  assert.deepEqual(Object.keys(a.layers), ['backend', 'frontend']);
+  assert.deepEqual(a.layers.frontend, ['frontend/**']);
+  assert.deepEqual(a.review.map((r) => r.agent),
+    ['backend-reviewer-agent', 'frontend-reviewer-agent', 'accessibility-reviewer-agent', 'spec-conformance-agent']);
+  assert.deepEqual(a.review[3]!.paths, ['**']);
+});
+
+test('artifactFiles names every file a run keeps under its artifacts dir', async () => {
+  const { artifactFiles } = await import('./config.js');
+  assert.deepEqual(artifactFiles('/art', 412), {
+    ticket: '/art/412-ticket.md', repro: '/art/412-repro.md', design: '/art/412-design.md', plan: '/art/412-plan.md',
+    cases: '/art/cases.json', verify: '/art/412-verify.md', result: '/art/412-result.json', ledger: '/art/412-handoffs.md',
+  });
 });

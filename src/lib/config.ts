@@ -57,6 +57,15 @@ export function expandPath(p: string): string {
  * config/project.json: everything about the project that GITLAB_REPO_URL does
  * not say. The project itself is never read from here — that is gitlabRepo().
  */
+export interface AgentsConfig {
+  /** layer → the agent that implements it */
+  implement: Record<string, string>;
+  /** layer → path patterns; the first layer listed is the default for a path that matches none */
+  layers: Record<string, string[]>;
+  /** which reviewer looks at which paths */
+  review: Array<{ agent: string; paths: string[] }>;
+}
+
 export interface ProjectConfig {
   labels: { entry: string; exit: string; inReview: string; blocked: string };
   preserveLabels: string[];
@@ -64,6 +73,7 @@ export interface ProjectConfig {
   merge: { mode: 'auto' | 'manual' };
   bugReproduction: boolean;
   hookPack?: string;
+  agents: AgentsConfig;
   seed: { links: string[]; copies: string[] };
 }
 
@@ -74,6 +84,11 @@ export function projectConfig(): ProjectConfig {
   const labels = raw.labels as Record<string, string>;
   for (const k of ['entry', 'exit', 'inReview', 'blocked']) {
     if (!labels?.[k]) throw new Error(`config/project.json labels.${k} is required`);
+  }
+  const agents = raw.agents as Partial<AgentsConfig> | undefined;
+  const missing = (v: unknown): boolean => !v || (Array.isArray(v) ? v.length === 0 : Object.keys(v as object).length === 0);
+  for (const k of ['implement', 'layers', 'review'] as const) {
+    if (missing(agents?.[k])) throw new Error(`config/project.json agents.${k} is required`);
   }
   const branches = raw.branches as Record<string, unknown>;
   const merge = (raw.merge as { mode?: string } | undefined) ?? {};
@@ -89,6 +104,7 @@ export function projectConfig(): ProjectConfig {
     merge: { mode: merge.mode === 'manual' ? 'manual' : 'auto' },
     bugReproduction: raw.bugReproduction !== false,
     hookPack: typeof raw.hookPack === 'string' && raw.hookPack ? raw.hookPack : undefined,
+    agents: { implement: agents!.implement!, layers: agents!.layers!, review: agents!.review! },
     seed: { links: seed.links ?? [], copies: seed.copies ?? [] },
   };
   return projectCache;
@@ -160,6 +176,9 @@ export function sessionCaps(): { maxTurns: number; timeoutMin: number; idleMin: 
   const n = (name: string, d: number): number => { const v = Number(envOr(name, '')); return Number.isFinite(v) && envOr(name, '') !== '' ? v : d; };
   return { maxTurns: n('ONESHOT_MAX_TURNS', 600), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
 }
+
+/** The model Solo's own stage agents run on. */
+export function stageModel(): string { return envOr('ONESHOT_STAGE_MODEL', 'opus'); }
 
 /** The one port the ticket's app runs on; there is no pool. */
 export function appPort(): number { return Number(envOr('ONESHOT_PORT', '8000')) || 8000; }
@@ -353,6 +372,20 @@ export function projectSessionEnv(): Record<string, string> {
 export function runDir(iid: number): string { return join(RUNS, String(iid)); }
 export function artifactDir(iid: number): string { return join(runDir(iid), 'artifacts'); }
 export function transcriptDir(iid: number): string { return join(runDir(iid), 'transcripts'); }
+
+export interface ArtifactFiles {
+  ticket: string; repro: string; design: string; plan: string;
+  cases: string; verify: string; result: string; ledger: string;
+}
+
+/** Every file a run keeps under its artifacts dir, named once so agents and conductor agree on them. */
+export function artifactFiles(dir: string, iid: number): ArtifactFiles {
+  const at = (suffix: string): string => join(dir, `${iid}-${suffix}`);
+  return {
+    ticket: at('ticket.md'), repro: at('repro.md'), design: at('design.md'), plan: at('plan.md'),
+    cases: join(dir, 'cases.json'), verify: at('verify.md'), result: at('result.json'), ledger: at('handoffs.md'),
+  };
+}
 
 // -------------------------------------------------------------- session env
 
