@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import '../lib/test-project-env.js';
-import { classify, mrPostCheck } from './outcome.js';
+import '../lib/test-scratch-home.js';
+import { ensureRunDirs, writeJournal } from '../lib/journal.js';
+import { classify, leasedWorktreeState, mrPostCheck, worktreeState } from './outcome.js';
 
 // test-project-env sets GITLAB_REPO_URL=https://gitlab.example.com/acme/erp, so issueUrl(412) is this.
 const CLOSES_412 = '[closes https://gitlab.example.com/acme/erp/-/issues/412]';
@@ -77,4 +83,56 @@ test('classify: what result assembly could not find is a problem that keeps the 
     'oneshot/ticket-412-x', 412, { findOpenMr: async () => mr() });
   assert.equal(o.kind, 'done');
   assert.deepEqual((o as { problems: string[] }).problems, ['solo-mr wrote no result file — assumptions, regressions and open findings are unknown']);
+});
+
+const MR_HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+const OTHER_HEAD = 'ffeeddccbbaa99887766554433221100ffeeddcc';
+const NOT_PUSHED = "the merge request's head a1b2c3d4 is not the worktree's HEAD ffeeddcc — the verified code was not pushed";
+const UNCOMMITTED = 'the worktree has uncommitted changes to tracked files — what was verified is not what was committed';
+const problemsWith = async (sha: string | null, state: { head: string | null; changed: string[] | null } | (() => never)) => {
+  const o = await classify(out(), 'oneshot/ticket-412-x', 412, { findOpenMr: async () => mr({ sha }), worktreeState: typeof state === 'function' ? state : () => state });
+  assert.equal(o.kind, 'done');
+  return (o as { problems: string[] }).problems;
+};
+
+test('classify: a merge request whose head is not the worktree\'s HEAD holds the gate', async () => {
+  assert.deepEqual(await problemsWith(MR_HEAD, { head: MR_HEAD, changed: [] }), []);
+  assert.deepEqual(await problemsWith(MR_HEAD, { head: OTHER_HEAD, changed: [] }), [NOT_PUSHED]);
+  assert.deepEqual(await problemsWith(MR_HEAD.toUpperCase(), { head: `${MR_HEAD}\n`, changed: [] }), [], 'the same commit however it is spelled');
+});
+
+test('classify: uncommitted changes to tracked files hold the gate', async () => {
+  assert.deepEqual(await problemsWith(MR_HEAD, { head: MR_HEAD, changed: [' M apps/leaves/views.py'] }), [UNCOMMITTED]);
+  assert.deepEqual(await problemsWith(MR_HEAD, { head: OTHER_HEAD, changed: ['M  apps/leaves/views.py', ' M apps/leaves/utils.py'] }), [NOT_PUSHED, UNCOMMITTED]);
+});
+
+test('classify: a git read that fails adds nothing', async () => {
+  assert.deepEqual(await problemsWith(MR_HEAD, { head: null, changed: null }), []);
+  assert.deepEqual(await problemsWith(null, { head: OTHER_HEAD, changed: null }), [], 'no head on the merge request: nothing to compare');
+  assert.deepEqual(await problemsWith(MR_HEAD, () => { throw new Error('git is not installed'); }), []);
+  const unasked = await classify(out(), 'b', 412, { findOpenMr: async () => mr({ sha: MR_HEAD }) });
+  assert.deepEqual((unasked as { problems: string[] }).problems, []);
+});
+
+test('worktreeState reads HEAD and tracked changes from a real repository, and nothing from a missing one', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'solo-wt-'));
+  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).toString().trim();
+  git('init', '-q', '-b', 'dev'); writeFileSync(join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-q', '-m', 'base');
+  assert.deepEqual(worktreeState(repo), { head: git('rev-parse', 'HEAD'), changed: [] });
+  writeFileSync(join(repo, 'untracked.txt'), 'x');
+  assert.deepEqual(worktreeState(repo).changed, [], 'an untracked file is not an uncommitted change');
+  writeFileSync(join(repo, 'a.txt'), '2\n');
+  assert.deepEqual(worktreeState(repo).changed, [' M a.txt']);
+  git('add', 'a.txt');
+  assert.deepEqual(worktreeState(repo).changed, ['M  a.txt'], 'staged and not committed counts');
+  assert.deepEqual(worktreeState('/nonexistent-worktree'), { head: null, changed: null });
+});
+
+test('the worktree a run is judged against is the one its journal names', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'solo-wt-'));
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'dev'], { stdio: 'pipe' });
+  ensureRunDirs(77);
+  writeJournal({ runId: 'r-77', iid: 77, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'running', pid: process.pid, worktree: repo, phases: [] });
+  assert.deepEqual(leasedWorktreeState(77), { head: null, changed: [] }, 'a repository with no commit yet: no HEAD, nothing changed');
+  assert.deepEqual(leasedWorktreeState(78), { head: null, changed: null }, 'no journal: nothing is known');
 });
