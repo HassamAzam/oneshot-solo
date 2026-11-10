@@ -13,6 +13,13 @@
  * and text that looks like a heading (`## 3 · x · y`, `### Report`) cannot
  * start a new entry or section when the file is read back.
  */
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, readFileSync } from 'node:fs';
+
+import { log } from '../lib/log.js';
+import { stripHandback } from '../lib/transcript.js';
+import type { AgentsConfig } from '../lib/config.js';
+import { isImplementAgent, reviewersFor } from './roster.js';
 
 /** One dispatch: the brief that went out, the report that came back, and what the conductor added. */
 export interface LedgerEntry {
@@ -26,22 +33,26 @@ const ENTRY_HEADER = /^## (\d+) · (\S+) · (.*)$/;
 const TIMES_LINE = /^(\S+) → (\S+) · (.*)$/;
 const SECTION_HEADER = /^### (Brief|Report|Facts)$/;
 const DEFAULT_ROUTING_LINES = 20;
-const ROUTING_LINE = /^(?:(?:wrote|assumed|could not|verdict|evidence|migrations|commit|lint|tests|cases|pass|fail|pre-existing|mr):|step \d+ \||\[(?:BLOCKER|SUGGESTION|NITPICK)\])/i;
+const ROUTING_LINE = /^(?:(?:wrote|assumed|could not|verdict|evidence|migrations|commit|lint|tests|cases|pass|fail|pre-existing|mr):|clean\s[—-]|step \d+ \||\[(?:BLOCKER|SUGGESTION|NITPICK)\])/i;
 const NO_ROUTING_LINES = '(no routing lines in its report)';
+
+const oneLine = (text: string): string => text.replace(/\s*[\r\n]\s*/g, ' ');
+
+const isoOrEpoch = (ms: number): string => new Date(Number.isFinite(ms) ? ms : 0).toISOString();
 
 const indented = (body: string): string => body.split('\n').map((line) => BODY_INDENT + line).join('\n');
 
 const section = (title: string, body: string): string => `### ${title}\n${indented(body)}\n\n`;
 
 /**
- * One ledger section. The description comes from a model, so any run of
- * whitespace containing a line break becomes one space: a description must not
- * be able to start a line of its own.
+ * One ledger section. The header fields come from a model, so a line break in
+ * the description or status becomes one space and whitespace in the agent name
+ * becomes `-`: no field can start a line of its own or split the header. A time
+ * that is not a number is written as the epoch rather than thrown on.
  */
 export function renderEntry(e: LedgerEntry): string {
-  const description = e.description.replace(/\s*[\r\n]\s*/g, ' ');
-  const times = `${new Date(e.startedAt).toISOString()} → ${new Date(e.endedAt).toISOString()} · ${e.status}`;
-  return `## ${e.n} · ${e.agent} · ${description}\n${times}\n\n`
+  const times = `${isoOrEpoch(e.startedAt)} → ${isoOrEpoch(e.endedAt)} · ${oneLine(e.status)}`;
+  return `## ${e.n} · ${e.agent.replace(/\s+/g, '-')} · ${oneLine(e.description)}\n${times}\n\n`
     + section('Brief', e.brief) + section('Report', e.report) + (e.facts ? section('Facts', e.facts) : '');
 }
 
@@ -93,7 +104,7 @@ export function parseLedger(text: string): LedgerEntry[] {
 
 /**
  * The lines of a report the orchestrator's rules act on (artifact paths,
- * commits, findings, verdicts, case results), trimmed and in order. Prose is
+ * commits, findings, verdicts, a reviewer's clean verdict, case results), trimmed and in order. Prose is
  * left out so a digest stays short however much an agent wrote.
  */
 export function routingLines(report: string, max = DEFAULT_ROUTING_LINES): string[] {
@@ -111,7 +122,7 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
   if (entries.length === 0) return '';
   const lines = ['## Handoffs so far'];
   for (const e of entries) {
-    lines.push(`${e.n}. ${e.agent} — ${e.description} — ${e.status}`);
+    lines.push(`${e.n}. ${e.agent} — ${oneLine(e.description)} — ${e.status}`);
     const routing = routingLines(e.report);
     const detail = [...(routing.length > 0 ? routing : [NO_ROUTING_LINES]), ...e.facts.split('\n').filter(Boolean)];
     for (const line of detail) lines.push(`   ${line}`);
@@ -123,4 +134,148 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
   }
   lines.push('Carry on from here by your rules.');
   return lines.join('\n');
+}
+
+/** What git says about the worktree. Every answer is empty when git cannot give it. */
+export interface GitFacts {
+  head(): string;
+  commitsSince(rev: string): string[];
+  filesChangedSince(rev: string): number;
+  changedAgainstBase(): string[];
+}
+
+/** Git facts for a worktree, read by running git; a failed call logs and answers empty. */
+export function gitFacts(worktree: string, base: string): GitFacts {
+  const run = (...args: string[]): string => {
+    try {
+      return execFileSync('git', ['-C', worktree, ...args], { stdio: 'pipe' }).toString().trim();
+    } catch (err) {
+      log.warn('git could not answer', { worktree, args, error: err instanceof Error ? err.message : String(err) });
+      return '';
+    }
+  };
+  const lines = (text: string): string[] => text.split('\n').filter(Boolean);
+  return {
+    head: () => run('rev-parse', '--short', 'HEAD'),
+    commitsSince: (rev) => lines(run('log', '--reverse', '--format=%h %s', `${rev}..HEAD`)),
+    filesChangedSince: (rev) => lines(run('diff', '--name-only', `${rev}..HEAD`)).length,
+    changedAgainstBase: () => lines(run('diff', '--name-only', `origin/${base}...HEAD`)),
+  };
+}
+
+/**
+ * The facts git adds to an agent's report: for an implement agent the commits
+ * it made and how many files they touched, and whenever the branch differs from
+ * its base, the reviewers that change calls for.
+ */
+export function afterFacts(agent: string, before: string | undefined, git: GitFacts, cfg: AgentsConfig): string {
+  const lines: string[] = [];
+  if (isImplementAgent(agent, cfg)) {
+    const commits = before ? git.commitsSince(before) : [];
+    if (commits.length === 0) lines.push('git: no new commit');
+    else lines.push(...commits.map((commit) => `git: ${commit}`), `git: ${git.filesChangedSince(before!)} files changed`);
+  }
+  const changed = git.changedAgainstBase();
+  if (changed.length > 0) lines.push(`reviewers: ${reviewersFor(changed, cfg).join(', ')}`);
+  return lines.join('\n');
+}
+
+export interface HandoffDeps {
+  facts: (agentType: string) => string;
+  digest: () => string;
+  cfg: AgentsConfig;
+  git: GitFacts;
+  ledgerPath: string;
+  tee: (frame: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+export interface HandoffHooks {
+  onDispatch(toolUseId: string, input: Record<string, unknown>): void;
+  onReport(toolUseId: string, response: unknown): string;
+  onAgentStart(agentType: string): string;
+  onAgentStop(agentId: string, agentType: string, transcriptPath: string): void;
+  onSessionStart(source: string): string;
+  noteTranscript(path: string | undefined): void;
+}
+
+interface Dispatched { agent: string; description: string; brief: string; startedAt: number; head: string | undefined }
+
+const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+const reportOf = (response: unknown): { report: string; status: string } => {
+  if (typeof response === 'string') return { report: stripHandback(response), status: 'unknown' };
+  const body = (response ?? {}) as { status?: unknown; content?: unknown };
+  const blocks = Array.isArray(body.content) ? (body.content as Array<{ type?: unknown; text?: unknown }>) : [];
+  const joined = blocks.filter((block) => block?.type === 'text').map((block) => text(block.text)).join('\n');
+  return { report: stripHandback(joined), status: text(body.status) || 'unknown' };
+};
+
+const nextNumber = (ledgerPath: string): number => {
+  try {
+    return Math.max(0, ...parseLedger(readFileSync(ledgerPath, 'utf8')).map((e) => e.n)) + 1;
+  } catch {
+    return 1;
+  }
+};
+
+/**
+ * The conductor's side of a handoff, with no model involved: remember the brief
+ * and the git head at dispatch; at return work out what git says happened,
+ * append the handoff to the ledger and hand the facts back to be read with the
+ * report. A callback never throws — a failed write or git call is logged and the
+ * callback answers empty, so a failure here makes a run poorer, never unsafe.
+ */
+export function handoffHooks(deps: HandoffDeps): HandoffHooks {
+  const now = deps.now ?? Date.now;
+  const dispatched = new Map<string, Dispatched>();
+  const sessionTranscripts = new Set<string>();
+  const tee = (frame: Record<string, unknown>): void => {
+    try { deps.tee(frame); } catch (err) { log.warn('could not tee a transcript path', { error: String(err) }); }
+  };
+  return {
+    onDispatch(toolUseId, input) {
+      try {
+        const agent = text(input.subagent_type);
+        dispatched.set(toolUseId, {
+          agent, description: text(input.description), brief: text(input.prompt), startedAt: now(),
+          head: isImplementAgent(agent, deps.cfg) ? deps.git.head() : undefined,
+        });
+      } catch (err) {
+        log.warn('could not note a dispatch', { toolUseId, error: String(err) });
+      }
+    },
+    onReport(toolUseId, response) {
+      const sent = dispatched.get(toolUseId);
+      if (!sent) return '';
+      dispatched.delete(toolUseId);
+      try {
+        const endedAt = now();
+        const { report, status } = reportOf(response);
+        const facts = afterFacts(sent.agent, sent.head, deps.git, deps.cfg);
+        const entry: LedgerEntry = { n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
+          startedAt: sent.startedAt, endedAt, brief: sent.brief, report, facts };
+        appendFileSync(deps.ledgerPath, renderEntry(entry));
+        return facts;
+      } catch (err) {
+        log.warn('could not record a handoff', { toolUseId, error: String(err) });
+        return '';
+      }
+    },
+    onAgentStart(agentType) {
+      try { return deps.facts(agentType); } catch (err) { log.warn('could not read agent facts', { agentType, error: String(err) }); return ''; }
+    },
+    onAgentStop(agentId, agentType, transcriptPath) {
+      tee({ type: 'oneshot', subtype: 'agent_transcript', agent_id: agentId, agent_type: agentType, path: transcriptPath });
+    },
+    onSessionStart(source) {
+      if (source !== 'compact') return '';
+      try { return deps.digest(); } catch (err) { log.warn('could not render the digest', { error: String(err) }); return ''; }
+    },
+    noteTranscript(path) {
+      if (!path || sessionTranscripts.has(path)) return;
+      sessionTranscripts.add(path);
+      tee({ type: 'oneshot', subtype: 'session_transcript', path });
+    },
+  };
 }

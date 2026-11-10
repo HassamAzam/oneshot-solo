@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { digestOf, parseLedger, renderEntry, routingLines, type LedgerEntry } from './handoffs.js';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterFacts, digestOf, gitFacts, handoffHooks, parseLedger, renderEntry, routingLines, type GitFacts, type LedgerEntry } from './handoffs.js';
 
 const e1: LedgerEntry = { n: 1, agent: 'solo-design', description: 'design the change', status: 'completed', startedAt: 1_794_000_000_000, endedAt: 1_794_000_300_000,
   brief: 'Ticket: /art/412-ticket.md\nWrite:  /art/412-design.md', report: 'wrote: /art/412-design.md\nassumed: the cut-off is month end\n\nThe trace starts at apps/payroll/utils.py:88.', facts: '' };
@@ -64,4 +68,103 @@ test('the digest lists every handoff, what is on disk, and how an earlier run en
   assert.ok(digestOf([e1], { artifacts: [], commits: [] }, 'finished').includes('The earlier run finished; its MR is open.'));
   assert.ok(digestOf([e1], { artifacts: [], commits: [] }).includes('On disk: nothing yet\nCommits on the branch: none\nCarry on'));
   assert.equal(digestOf([], { artifacts: [], commits: [] }), '');
+});
+
+const cfg = { implement: { backend: 'backend-agent', frontend: 'frontend-agent' }, layers: { backend: ['apps/**'], frontend: ['frontend/**'] },
+  review: [{ agent: 'backend-reviewer-agent', paths: ['apps/**'] }, { agent: 'spec-conformance-agent', paths: ['**'] }] };
+const fakeGit = (o: Partial<Record<keyof GitFacts, unknown>> = {}): GitFacts => ({
+  head: () => (o.head as string) ?? 'aaa1111', commitsSince: () => (o.commitsSince as string[]) ?? [],
+  filesChangedSince: () => (o.filesChangedSince as number) ?? 0, changedAgainstBase: () => (o.changedAgainstBase as string[]) ?? [] });
+
+test('afterFacts: commits and reviewers for an implement agent; nothing for a first design handoff', () => {
+  const moved = fakeGit({ commitsSince: ['b2c3d4e step 1: add field'], filesChangedSince: 2, changedAgainstBase: ['apps/x/models.py'] });
+  assert.equal(afterFacts('backend-agent', 'aaa1111', moved, cfg),
+    'git: b2c3d4e step 1: add field\ngit: 2 files changed\nreviewers: backend-reviewer-agent, spec-conformance-agent');
+  assert.equal(afterFacts('backend-agent', 'aaa1111', fakeGit(), cfg), 'git: no new commit');
+  assert.equal(afterFacts('backend-agent', undefined, fakeGit(), cfg), 'git: no new commit');
+  assert.equal(afterFacts('solo-design', 'aaa1111', fakeGit(), cfg), '');
+  assert.equal(afterFacts('solo-cases', 'aaa1111', fakeGit({ changedAgainstBase: ['frontend/src/a.js'] }), cfg), 'reviewers: spec-conformance-agent');
+});
+
+test('a handoff is recorded: brief at dispatch, report and facts at return, numbered after what the ledger holds', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), '412-handoffs.md');
+  writeFileSync(ledgerPath, renderEntry(e1));
+  const frames: Array<Record<string, unknown>> = [];
+  let t = 1000;
+  const h = handoffHooks({ facts: (a) => `FACTS for ${a}`, digest: () => 'DIGEST', cfg, ledgerPath, tee: (f) => frames.push(f), now: () => (t += 1000),
+    git: fakeGit({ commitsSince: ['b2c3d4e step 1: add field'], filesChangedSince: 2, changedAgainstBase: ['apps/x/models.py'] }) });
+
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  const ctx = h.onReport('tu1', { status: 'completed', content: [{ type: 'text', text: 'commit: b2c3d4e step 1: add field\nlint: clean' }] });
+
+  assert.equal(ctx, 'git: b2c3d4e step 1: add field\ngit: 2 files changed\nreviewers: backend-reviewer-agent, spec-conformance-agent');
+  const entries = parseLedger(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[1], { n: 2, agent: 'backend-agent', description: 'plan step 1', status: 'completed', startedAt: 2000, endedAt: 3000,
+    brief: 'Do: plan step 1', report: 'commit: b2c3d4e step 1: add field\nlint: clean', facts: ctx });
+});
+
+test('several text blocks of a response are joined into one report, and a report with no contract lines still gets its entry', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, git: fakeGit(), tee: () => {}, ledgerPath });
+  h.onDispatch('tu1', { subagent_type: 'solo-design', description: 'design', prompt: 'brief' });
+  assert.equal(h.onReport('tu1', { content: [{ type: 'text', text: 'first' }, { type: 'image' }, { type: 'text', text: 'second' }] }), '');
+  const [entry] = parseLedger(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(entry!.report, 'first\nsecond');
+  assert.equal(entry!.status, 'unknown');
+});
+
+test('the other callbacks: agent facts, the digest on compaction, each transcript path teed once', () => {
+  const frames: Array<Record<string, unknown>> = [];
+  const h = handoffHooks({ facts: (a) => `FACTS for ${a}`, digest: () => 'DIGEST', cfg, git: fakeGit(), tee: (f) => frames.push(f),
+    ledgerPath: join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md') });
+  assert.equal(h.onAgentStart('solo-plan'), 'FACTS for solo-plan');
+  assert.equal(h.onSessionStart('compact'), 'DIGEST');
+  assert.equal(h.onSessionStart('startup'), '');
+  h.noteTranscript('/p/main.jsonl'); h.noteTranscript('/p/main.jsonl'); h.noteTranscript(undefined);
+  h.onAgentStop('a1', 'backend-agent', '/p/subagents/agent-a1.jsonl');
+  assert.deepEqual(frames, [
+    { type: 'oneshot', subtype: 'session_transcript', path: '/p/main.jsonl' },
+    { type: 'oneshot', subtype: 'agent_transcript', agent_id: 'a1', agent_type: 'backend-agent', path: '/p/subagents/agent-a1.jsonl' },
+  ]);
+});
+
+test('a report with no dispatch on record, and a ledger that cannot be written, never throw', () => {
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, git: fakeGit(), tee: () => {}, ledgerPath: '/nonexistent-dir/l.md' });
+  assert.equal(h.onReport('unknown', 'a bare string response'), '');
+  assert.equal(existsSync('/nonexistent-dir/l.md'), false);
+  h.onDispatch('tu1', { subagent_type: 'solo-design', description: 'd', prompt: 'p' });
+  assert.equal(h.onReport('tu1', 'a bare string response'), '');
+});
+
+test('gitFacts reads a real repository and answers empty for a missing one', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'solo-git-'));
+  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).toString().trim();
+  git('init', '-q', '-b', 'dev'); writeFileSync(join(repo, 'a.txt'), '1'); git('add', '.'); git('commit', '-q', '-m', 'base');
+  git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  const g = gitFacts(repo, 'dev');
+  const before = g.head();
+  mkdirSync(join(repo, 'apps'), { recursive: true }); writeFileSync(join(repo, 'apps', 'm.py'), 'x'); git('add', '.'); git('commit', '-q', '-m', 'step 1: add field');
+  assert.match(g.commitsSince(before)[0]!, /^[0-9a-f]{7,} step 1: add field$/);
+  assert.equal(g.filesChangedSince(before), 1);
+  assert.deepEqual(g.changedAgainstBase(), ['apps/m.py']);
+  const none = gitFacts('/nonexistent-worktree', 'dev');
+  assert.equal(none.head(), ''); assert.deepEqual(none.commitsSince('x'), []); assert.deepEqual(none.changedAgainstBase(), []);
+});
+
+test('the digest collapses a line break in a description the way the ledger does', () => {
+  assert.ok(digestOf([{ ...e1, description: 'a\nb' }], { artifacts: [], commits: [] }).split('\n').includes('1. solo-design — a b — completed'));
+});
+
+test('a header field cannot break an entry: spaces in the agent, a line break in the status, a time that is not a number', () => {
+  const parsed = parseLedger(renderEntry({ ...e1, agent: 'odd agent', status: 'comp\nleted', startedAt: NaN }));
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]!.agent, 'odd-agent');
+  assert.equal(parsed[0]!.status, 'comp leted');
+  assert.equal(parsed[0]!.startedAt, 0);
+});
+
+test('routingLines keeps a reviewer\'s clean verdict', () => {
+  assert.deepEqual(routingLines('## Backend Review\nClean — no backend findings.'), ['Clean — no backend findings.']);
+  assert.deepEqual(routingLines('  Clean - nothing to flag'), ['Clean - nothing to flag']);
 });

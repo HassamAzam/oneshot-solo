@@ -82,3 +82,7 @@ test('stripHandback leaves the agent\'s own words: no preamble, no indent, no us
   assert.equal(stripHandback('  indented prose stays indented without a preamble'), '  indented prose stays indented without a preamble');
   assert.equal(stripHandback(''), '');
 });
+
+test('stripHandback with a reworded preamble drops only the first line', () => {
+  assert.equal(stripHandback('[Subagent hand-back] reworded preamble.\n  commit: abc\nagentId: a1\n<usage>x</usage>'), 'commit: abc');
+});
