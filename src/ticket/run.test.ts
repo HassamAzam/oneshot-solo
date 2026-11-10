@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
 import {
@@ -286,11 +286,42 @@ test('carryForward copies the archived run\'s artifacts; with nothing to copy th
   writeFileSync(join(archived, 'artifacts', '33-design.md'), 'design');
   writeFileSync(join(archived, 'artifacts', '33-handoffs.md'), 'ledger');
   writeFileSync(join(archived, 'artifacts', 'screens', '01.png'), 'png');
+  writeFileSync(join(archived, 'artifacts', '33-result.json'), '{"summary":"earlier"}');
   assert.equal(carryForward(archived, 33), true);
+  assert.equal(existsSync(artifactFiles(artifactDir(33), 33).result), false, 'assembly must never read the earlier run\'s result as this run\'s');
+  assert.equal(readFileSync(join(artifactDir(33), '33-result.prev.json'), 'utf8'), '{"summary":"earlier"}');
   assert.equal(readFileSync(join(artifactDir(33), '33-design.md'), 'utf8'), 'design');
   assert.equal(readFileSync(join(artifactDir(33), '33-handoffs.md'), 'utf8'), 'ledger');
   assert.equal(existsSync(join(artifactDir(33), 'screens', '01.png')), true);
   assert.equal(carryForward(null, 34), false);
   assert.equal(carryForward(mkdtempSync(join(tmpdir(), 'solo-empty-')), 34), false);        // an archive with no artifacts dir
   assert.equal(carryForward('/nonexistent/archive', 34), false);
+});
+
+test('a carry that fails leaves the new run\'s artifacts exactly as they were, with no temporary directory behind', () => {
+  ensureRunDirs(35);
+  writeFileSync(join(artifactDir(35), 'stray.txt'), 'stray');
+  const runDirBefore = readdirSync(dirname(artifactDir(35))).sort();
+  const archived = mkdtempSync(join(tmpdir(), 'solo-broken-'));
+  writeFileSync(join(archived, 'artifacts'), 'not a directory');
+  assert.equal(carryForward(archived, 35), false);
+  assert.deepEqual(readdirSync(artifactDir(35)), ['stray.txt']);
+  assert.equal(readFileSync(join(artifactDir(35), 'stray.txt'), 'utf8'), 'stray');
+  assert.deepEqual(readdirSync(dirname(artifactDir(35))).sort(), runDirBefore);
+});
+
+test('a prep whose every step throws still runs the attempt, with an empty digest', async () => {
+  ensureRunDirs(36);
+  writeJournal({ runId: 'r-36', iid: 36, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  const boom = (): never => { throw new Error('boom'); };
+  const prep: AttemptPrep = { writeTicket: boom, digest: boom, telemetry: boom };
+  const digests: Array<string | undefined> = [];
+  const final = await attemptLoop({ ...base, iid: 36, runId: 'r-36' } as never, async (input) => {
+    digests.push(input.digest);
+    return out('ok', { sessionId: 's-36' }) as never;
+  }, 0, prep);
+  assert.equal(final.status, 'ok');
+  assert.equal(final.sessionId, 's-36');
+  assert.deepEqual(digests, ['']);
+  assert.equal(readJournal(36)!.phases[0]!.orchestrator!.turns, 0);
 });

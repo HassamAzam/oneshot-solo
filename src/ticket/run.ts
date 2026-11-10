@@ -19,7 +19,9 @@
  * the new run so it carries on rather than starting over. A merged ticket is
  * not a comeback: it gets a fresh branch and nothing is carried.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 import {
   PROJECT_TARGET, appPort, artifactDir, artifactFiles, projectConfig, sessionModel, type ArtifactFiles,
@@ -324,20 +326,43 @@ export function earlierOf(existing: RunJournal): string {
 }
 
 /**
- * Copy an archived run's artifacts — notes, ledger, result file, screenshots —
- * into the new run's artifacts dir. False when there was nothing to copy or the
- * copy failed; the run then starts clean.
+ * Copy an archived run's artifacts — notes, ledger, screenshots, its result
+ * file — into the new run's artifacts dir. False when there was nothing to copy
+ * or the copy failed; the run then starts clean.
+ *
+ * The earlier result file lands as `<iid>-result.prev.json`, never under the
+ * name result assembly reads: a comeback that ends without writing its own
+ * would otherwise be assembled from the earlier run's summary, MR and open
+ * findings, and be gated on stale data instead of on the missing file.
+ *
+ * The copy goes to a directory beside the artifacts dir first and is moved in
+ * only once it is whole, so a copy that fails part-way leaves the new run's
+ * artifacts as they were.
  */
 export function carryForward(archived: string | null, iid: number): boolean {
   if (!archived) return false;
   const from = join(archived, 'artifacts');
   if (!existsSync(from)) return false;
+  const dest = artifactDir(iid);
+  const staging = `${dest}.carry-${process.pid}`;
+  const resultName = basename(artifactFiles(dest, iid).result);
+  const moved: string[] = [];
   try {
-    cpSync(from, artifactDir(iid), { recursive: true });
+    rmSync(staging, { recursive: true, force: true });
+    cpSync(from, staging, { recursive: true });
+    mkdirSync(dest, { recursive: true });
+    for (const name of readdirSync(staging)) {
+      const target = join(dest, name === resultName ? resultName.replace(/\.json$/, '.prev.json') : name);
+      renameSync(join(staging, name), target);
+      moved.push(target);
+    }
     return true;
   } catch (err) {
+    for (const target of moved) rmSync(target, { recursive: true, force: true });
     log.warn(`#${iid} could not carry the earlier run's artifacts forward`, { error: (err as Error)?.message ?? String(err) });
     return false;
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -413,7 +438,7 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
         updateJournal(iid, { continues: existing.runId, earlier });
         log.info(`#${iid} carries on from run ${existing.runId} (${earlier.slice(0, 120)})`);
       } else {
-        log.info(`#${iid} came back on run ${existing.runId}'s branch, but it left no artifacts to carry — starting clean`);
+        log.info(`#${iid} came back on run ${existing.runId}'s branch with nothing carried from it — starting clean`);
       }
     }
 
