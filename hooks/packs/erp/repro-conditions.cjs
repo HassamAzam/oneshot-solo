@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * SessionStart: put the conditions that hide a real bug in front of a bug
- * ticket's session before it plans a reproduction.
+ * SubagentStart: put the conditions that hide a real bug in front of the agent
+ * that reproduces a bug ticket before it plans a reproduction.
  *
  * WHY A HOOK AND NOT A PROMPT LINE. `bug-reproduction/SKILL.md` already says to
  * read `refs/why-it-did-not-reproduce.md`, and that instruction has now been
@@ -18,12 +18,13 @@
  * the ACCOUNT has to be the right one before you log in, and the OPTION has to
  * be enumerated while you are still choosing what to click. Read at verdict
  * time they are a post-mortem; read at planning time they change what gets run.
- * That is why this fires at SessionStart rather than on a write.
+ * That is why this fires when the agent starts rather than on a write.
  *
- * SCOPE. Tickets labelled `Bug` only, read from ONESHOT_TICKET_LABELS (the
- * comma list the conductor puts in the session env). It used to self-gate on
- * the `research` phase; Solo has one `ticket` session, so the label is the only
- * thing left that says whether a reproduction is planned at all. A feature
+ * SCOPE. Fires when the `solo-reproduce` agent starts, and only for it (the
+ * pack manifest names the agent; the runner stays silent for any other). Within
+ * that, tickets labelled `Bug` only, read from ONESHOT_TICKET_LABELS (the comma
+ * list the conductor puts in the session env): the label is what says whether a
+ * reproduction is planned at all. A feature
  * ticket exits before reading anything. The brief still leads with its own
  * applicability, for the bug that turns out to need no reproduction.
  *
@@ -39,6 +40,8 @@ const path = require('node:path');
 const C = require(path.join(__dirname, '..', '..', '_common.cjs'));
 
 C.bailIfNotOneshot();
+
+const input = C.readInput();
 
 const SKILL = 'bug-reproduction';
 const REF = 'why-it-did-not-reproduce.md';
@@ -72,11 +75,6 @@ function refPath() {
     path.join(REPO, 'skills', SKILL, 'refs', REF),
   ];
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
-}
-
-function inject(context) {
-  C.emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } });
-  process.exit(0);
 }
 
 const labels = String(process.env.ONESHOT_TICKET_LABELS || '').split(',').map((s) => s.trim().toLowerCase());
@@ -114,16 +112,17 @@ const oversized = bytes > MAX_INLINE_BYTES;
 C.event('repro_conditions_injected', { file, bytes, oversized });
 
 if (oversized) {
-  inject(
+  C.inject(
     `## Before you plan a reproduction — read this\n\n` +
     `If this ticket is a bug: \`${file}\` has outgrown an inline brief. READ IT NOW, before you ` +
     'choose an account or click an option, not when you come to write the verdict. It holds the ' +
     'conditions under which a bug that is really there comes back `not-reproduced`. ' +
     'If this ticket is a feature, ignore this and carry on.',
+    input,
   );
 }
 
-inject(
+C.inject(
   `## The conditions that hide a real bug\n\n` +
   '**Applies if this ticket is a bug.** If it is a feature and your reproduction is going to be ' +
   '`not-applicable`, stop reading here and carry on.\n\n' +
@@ -140,4 +139,5 @@ inject(
   '`not-reproduced` has to answer before you record it.\n\n' +
   `Source of truth, if you need to re-read it: \`${file}\`\n\n` +
   `---\n\n${ref}`,
+  input,
 );

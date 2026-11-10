@@ -790,6 +790,10 @@ out="$(ONESHOT_TICKET_LABELS="Loop,Bug" printf '{}' | ONESHOT_TICKET_LABELS="Loo
 if printf '%s' "$out" | grep -q '"hookEventName":"SessionStart"'; then green "  PASS  repro-conditions injects for a Bug ticket"; PASS=$((PASS+1)); else red "  FAIL  repro-conditions did not inject for Bug"; FAIL=$((FAIL+1)); fi
 out="$(ONESHOT_TICKET_LABELS="Loop" printf '{}' | ONESHOT_TICKET_LABELS="Loop" "$NODE" "$ROOT/hooks/packs/erp/repro-conditions.cjs" 2>/dev/null)"
 if [ -z "$out" ] || ! printf '%s' "$out" | grep -q 'additionalContext'; then green "  PASS  repro-conditions stays quiet without Bug"; PASS=$((PASS+1)); else red "  FAIL  repro-conditions injected without Bug"; FAIL=$((FAIL+1)); fi
+out="$(printf '{"hook_event_name":"SubagentStart","agent_type":"solo-cases"}' | "$NODE" "$ROOT/hooks/packs/erp/traps-brief.cjs" 2>/dev/null)"
+if printf '%s' "$out" | grep -q '"hookEventName":"SubagentStart"'; then green "  PASS  traps-brief answers under the event that fired"; PASS=$((PASS+1)); else red "  FAIL  traps-brief answered a SubagentStart as something else"; FAIL=$((FAIL+1)); fi
+out="$(printf '{"hook_event_name":"SubagentStart","agent_type":"solo-reproduce"}' | ONESHOT_TICKET_LABELS="Loop,Bug" "$NODE" "$ROOT/hooks/packs/erp/repro-conditions.cjs" 2>/dev/null)"
+if printf '%s' "$out" | grep -q '"hookEventName":"SubagentStart"'; then green "  PASS  repro-conditions answers under the event that fired"; PASS=$((PASS+1)); else red "  FAIL  repro-conditions answered a SubagentStart as something else"; FAIL=$((FAIL+1)); fi
 
 echo
 echo "git-guard (ticket text is data)"

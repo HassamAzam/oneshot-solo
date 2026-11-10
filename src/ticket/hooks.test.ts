@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../lib/test-project-env.js';
-import { hooksFor, guardEnv, packManifest } from './hooks.js';
+import { failsClosed, hooksFor, guardEnv, packManifest } from './hooks.js';
 
 test('guardEnv forwards only PATH, HOME, CONTEXT_REPO and ONESHOT_*, never the two ONESHOT_ credentials', () => {
   // guardEnv overlays the conductor's own process.env, and config.ts loads this
@@ -20,7 +20,7 @@ test('guardEnv forwards only PATH, HOME, CONTEXT_REPO and ONESHOT_*, never the t
   }
 });
 
-test('hooksFor registers the six core guards and the erp pack from its manifest', () => {
+test('hooksFor registers the seven core guards and the erp pack from its manifest', () => {
   const h = hooksFor({ ONESHOT_PHASE: 'ticket' }) as Record<string, Array<{ matcher?: string; hooks: unknown[]; timeout: number }>>;
   const pre = h.PreToolUse!.map((m) => m.matcher ?? '*');
   assert.ok(pre.includes('^Bash$'));                                   // git-guard
@@ -31,12 +31,16 @@ test('hooksFor registers the six core guards and the erp pack from its manifest'
   assert.ok(!mr.test('mcp__gitlab__get_merge_request'));
   assert.equal(h.PreToolUse![0]!.matcher, undefined);                  // pause-check first, unmatched
   assert.ok(h.PostToolUse!.some((m) => m.timeout === 60));             // py-lint from the pack
-  assert.equal(h.SessionStart!.length, 2);                             // traps-brief, repro-conditions
+  assert.ok(pre.includes('^(Agent|Task)$'));                           // handoff-guard
+  assert.equal(h.SessionStart, undefined);                             // the pack's briefs moved to SubagentStart
+  assert.equal(h.SubagentStart!.length, 2);                            // traps-brief → solo-cases, repro-conditions → solo-reproduce
 });
 
 test('a pack manifest entry is {script, event, matcher?, timeoutMs}', () => {
   const m = packManifest('erp');
-  assert.ok(m.every((e) => typeof e.script === 'string' && ['PreToolUse', 'PostToolUse', 'SessionStart'].includes(e.event)));
+  assert.ok(m.every((e) => typeof e.script === 'string' && ['PreToolUse', 'PostToolUse', 'SessionStart', 'SubagentStart'].includes(e.event)));
+  assert.equal(m.find((e) => e.script === 'traps-brief.cjs')!.agent, 'solo-cases');
+  assert.equal(m.find((e) => e.script === 'repro-conditions.cjs')!.agent, 'solo-reproduce');
   assert.ok(m.some((e) => e.script === 'py-lint.cjs' && e.timeoutMs === 60000));
 });
 
@@ -60,7 +64,45 @@ test('callbacks spawn the real guards: a core deny and a pack injection', async 
   const allowed = await git({ tool_name: 'Bash', tool_input: { command: 'git status' } });
   assert.deepEqual(allowed, {});
 
-  const traps = h.SessionStart![0]!.hooks[0]!;
-  const brief = await traps({ hook_event_name: 'SessionStart' });
-  assert.equal(brief.hookSpecificOutput?.hookEventName, 'SessionStart');
+  const traps = h.SubagentStart![0]!.hooks[0]!;
+  const brief = await traps({ hook_event_name: 'SubagentStart', agent_type: 'solo-cases' });
+  assert.equal(brief.hookSpecificOutput?.hookEventName, 'SubagentStart');
+  assert.deepEqual(await traps({ hook_event_name: 'SubagentStart', agent_type: 'backend-agent' }), {});
+
+  const guard = hooksFor({ ...env, ONESHOT_ROSTER: 'solo-design' }, { pack: null }) as Record<string, Array<{ matcher?: string; hooks: Cb[] }>>;
+  const dispatch = guard.PreToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+  assert.equal((await dispatch({ tool_name: 'Agent', tool_input: { subagent_type: 'general-purpose' } })).hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+test('only handoff-guard fails closed', () => {
+  assert.equal(failsClosed('handoff-guard.cjs'), true);
+  for (const g of ['git-guard.cjs', 'write-scope.cjs', 'mr-gate.cjs', 'pause-check.cjs']) assert.equal(failsClosed(g), false, g);
+});
+
+test('with handoffs: each callback answers in its event\'s shape and notes the transcript path', async () => {
+  const calls: string[] = [];
+  const handoffs = {
+    onDispatch: (id: string, input: Record<string, unknown>) => { calls.push(`dispatch ${id} ${String(input.subagent_type)}`); },
+    onReport: (id: string) => (id === 'tu1' ? 'git: no new commit' : ''),
+    onAgentStart: (a: string) => `FACTS ${a}`,
+    onAgentStop: (id: string, a: string, p: string) => { calls.push(`stop ${id} ${a} ${p}`); },
+    onSessionStart: (s: string) => (s === 'compact' ? 'DIGEST' : ''),
+    noteTranscript: (p: string | undefined) => { if (p) calls.push(`note ${p}`); },
+  };
+  type Cb2 = (input: Record<string, unknown>, toolUseId?: string) => Promise<Record<string, Record<string, string> | undefined>>;
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket' }, { pack: null, handoffs }) as Record<string, Array<{ matcher?: string; hooks: Cb2[] }>>;
+
+  const pre = h.PreToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks;
+  assert.equal(pre.length, 2);                                          // the guard, then the recorder
+  await pre[1]!({ tool_name: 'Agent', tool_input: { subagent_type: 'solo-design' }, transcript_path: '/p/main.jsonl' }, 'tu1');
+  await pre[1]!({ tool_name: 'Agent', tool_input: { subagent_type: 'Explore' }, agent_id: 'a9' }, 'tu9');           // inside an agent: not recorded
+  const post = h.PostToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+  assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {} }, 'tu1'), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'git: no new commit' } });
+  assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {} }, 'tu2'), {});
+  assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {}, agent_id: 'a9' }, 'tu9'), {});
+  assert.deepEqual(await h.SubagentStart![0]!.hooks[0]!({ agent_id: 'a1', agent_type: 'solo-plan' }), { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: 'FACTS solo-plan' } });
+  await h.SubagentStop![0]!.hooks[0]!({ agent_id: 'a1', agent_type: 'solo-plan', agent_transcript_path: '/p/subagents/agent-a1.jsonl' });
+  assert.deepEqual(await h.SessionStart![0]!.hooks[0]!({ source: 'compact' }), { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'DIGEST' } });
+  assert.deepEqual(await h.SessionStart![0]!.hooks[0]!({ source: 'startup' }), {});
+  assert.deepEqual(calls, ['note /p/main.jsonl', 'dispatch tu1 solo-design', 'stop a1 solo-plan /p/subagents/agent-a1.jsonl']);
 });

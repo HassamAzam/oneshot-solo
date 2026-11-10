@@ -14,7 +14,7 @@
  * security guard is the failure that matters.
  *
  * Two sets are registered:
- *   - the six CORE guards in hooks/, always, because the session holds Bash,
+ *   - the seven CORE guards in hooks/, always, because the session holds Bash,
  *     the write tools and the MR tools for hours under bypassPermissions;
  *   - a project PACK, hooks/packs/<name>/, named by config/project.json
  *     `hookPack` and described by that directory's pack.json manifest.
@@ -26,16 +26,24 @@
  *
  * Every guard fails OPEN — timeout, spawn error, non-JSON — because a broken
  * guard must never wedge a session. FAIL_CLOSED is the escape hatch for a guard
- * whose promise is the opposite, and it is EMPTY. It is kept because the
- * asymmetry is the load-bearing part: a guard standing between a session and an
- * irreversible action must deny when it cannot run, and that belongs in one
+ * whose promise is the opposite, and it holds one: handoff-guard. It normalises
+ * every dispatch to a foreground call on a named agent; a dispatch that left
+ * un-normalised because the guard could not run would go to the background and
+ * settle the run on a premature result, so a guard that cannot run must deny.
+ * The asymmetry is the load-bearing part — a guard standing between a session
+ * and an irreversible action denies when it cannot run, and that belongs in one
  * place rather than being rediscovered by whoever adds the next one.
+ *
+ * The in-process callbacks that record and report around a dispatch
+ * (HandoffHooks) are not guards and fail open: each is wrapped, logs and
+ * answers `{}`.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT, envOr, projectConfig } from '../lib/config.js';
 import { log } from '../lib/log.js';
+import type { HandoffHooks } from './handoffs.js';
 
 type HookOutput = Record<string, unknown>;
 
@@ -53,7 +61,11 @@ const NODE = envOr('ONESHOT_NODE', process.execPath);
 const HOOK_TIMEOUT_MS = 15_000;
 
 /** Guards that must DENY rather than allow when they cannot run. */
-const FAIL_CLOSED = new Set<string>();
+const FAIL_CLOSED = new Set<string>(['handoff-guard.cjs']);
+
+export function failsClosed(label: string): boolean {
+  return FAIL_CLOSED.has(label);
+}
 
 /** The .cjs deny shape, mirrored exactly so a model reads one contract. */
 function denyPayload(reason: string): HookOutput {
@@ -68,7 +80,7 @@ function denyPayload(reason: string): HookOutput {
 
 function guardFailure(label: string, why: string): HookOutput {
   log.warn(`guard ${label} did not run`, { why });
-  if (!FAIL_CLOSED.has(label)) return {};
+  if (!failsClosed(label)) return {};
   return denyPayload(
     `Denied: the ${label} guard could not run (${why}), and it fails closed. ` +
     'Report this in `blocked` — an operator has to fix the guard, and no retry of yours ' +
@@ -160,7 +172,7 @@ function runGuard(
 }
 
 /** One entry of hooks/packs/<name>/pack.json. */
-export interface PackHook { script: string; event: 'PreToolUse' | 'PostToolUse' | 'SessionStart'; matcher?: string; timeoutMs: number }
+export interface PackHook { script: string; event: 'PreToolUse' | 'PostToolUse' | 'SessionStart' | 'SubagentStart'; matcher?: string; agent?: string; timeoutMs: number }
 
 /** Read a pack's manifest. Throws when the pack has none: a named pack that cannot load is a config fault, not "no pack". */
 export function packManifest(name: string): PackHook[] {
@@ -175,7 +187,62 @@ const WRITE = '^Write$';
 const BASH = '^Bash$';
 /** Every GitLab write the session is allowed: mr-gate holds each to the run's project. */
 const MR_TOOLS = '^mcp__gitlab__(create_merge_request|update_merge_request|create_merge_request_note|upload_markdown)$';
+const DISPATCH = '^(Agent|Task)$';
 const READ_OR_BASH = '^(Read|NotebookRead|Grep|Bash)$';
+
+type Entry = { matcher?: string; hooks: unknown[]; timeout: number };
+type Payload = Record<string, unknown>;
+type HookArgs = [input: unknown, toolUseId?: string];
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/**
+ * An in-process callback for one event: it notes the payload's transcript path,
+ * runs `body`, and answers with `body`'s text as that event's additional
+ * context, or `{}` when there is none. It never throws — a recorder that broke
+ * a dispatch would be worse than one that went quiet.
+ */
+function inProcess(
+  handoffs: HandoffHooks, event: string,
+  body: (input: Payload, toolUseId: string) => string | void,
+): (...args: HookArgs) => Promise<HookOutput> {
+  return async (raw, toolUseId) => {
+    try {
+      const input = (raw ?? {}) as Payload;
+      handoffs.noteTranscript(str(input.transcript_path) || undefined);
+      const context = body(input, str(toolUseId));
+      return context ? { hookSpecificOutput: { hookEventName: event, additionalContext: context } } : {};
+    } catch (err) {
+      log.warn(`${event} callback failed`, { why: err instanceof Error ? err.message : String(err) });
+      return {};
+    }
+  };
+}
+
+/** The callbacks that record and report around a dispatch, keyed by event. */
+function handoffEntries(handoffs: HandoffHooks): Record<string, Entry[]> {
+  const onMainThread = (input: Payload) => !input.agent_id;
+  return {
+    PostToolUse: [{
+      matcher: DISPATCH, timeout: 15,
+      hooks: [inProcess(handoffs, 'PostToolUse', (input, id) => (onMainThread(input) ? handoffs.onReport(id, input.tool_response) : ''))],
+    }],
+    SubagentStart: [{
+      timeout: 15,
+      hooks: [inProcess(handoffs, 'SubagentStart', (input) => handoffs.onAgentStart(str(input.agent_type)))],
+    }],
+    SubagentStop: [{
+      timeout: 15,
+      hooks: [inProcess(handoffs, 'SubagentStop', (input) => {
+        handoffs.onAgentStop(str(input.agent_id), str(input.agent_type), str(input.agent_transcript_path));
+      })],
+    }],
+    SessionStart: [{
+      timeout: 15,
+      hooks: [inProcess(handoffs, 'SessionStart', (input) => handoffs.onSessionStart(str(input.source)))],
+    }],
+  };
+}
 
 /**
  * Build the SDK `hooks` option for one session.
@@ -183,25 +250,40 @@ const READ_OR_BASH = '^(Read|NotebookRead|Grep|Bash)$';
  * `env` carries the identity the guards read (ONESHOT_PHASE=ticket,
  * ONESHOT_WRITE_SCOPES, ONESHOT_WORKTREE, ONESHOT_BRANCH, ONESHOT_TICKET_LABELS,
  * …). `opts.pack` overrides config/project.json `hookPack`; `null` means core
- * only.
+ * only. `opts.handoffs` adds the in-process callbacks around a dispatch.
  */
-export function hooksFor(env: Record<string, string>, opts: { pack?: string | null } = {}): Record<string, unknown[]> {
+export function hooksFor(env: Record<string, string>, opts: { pack?: string | null; handoffs?: HandoffHooks } = {}): Record<string, unknown[]> {
   const pack = opts.pack === undefined ? (projectConfig().hookPack ?? null) : opts.pack;
   const core = (script: string) => async (input: unknown) => runGuard(join(ROOT, 'hooks', script), script, input, env);
-  const out: Record<string, Array<{ matcher?: string; hooks: unknown[]; timeout: number }>> = {
+  const { handoffs } = opts;
+  const out: Record<string, Entry[]> = {
     PreToolUse: [
       // pause-check first and unmatched: the brake has to see every call.
       { hooks: [core('pause-check.cjs')], timeout: 15 },
       { matcher: WRITE_TOOLS, hooks: [core('write-scope.cjs')], timeout: 15 },
       { matcher: WRITE, hooks: [core('churn-guard.cjs')], timeout: 15 },
       { matcher: BASH, hooks: [core('git-guard.cjs')], timeout: 20 },
+      {
+        matcher: DISPATCH,
+        hooks: [core('handoff-guard.cjs'), ...(handoffs ? [inProcess(handoffs, 'PreToolUse', (input, id) => {
+          if (input.agent_id) return;
+          handoffs.onDispatch(id, (input.tool_input ?? {}) as Payload);
+        })] : [])],
+        timeout: 15,
+      },
       { matcher: MR_TOOLS, hooks: [core('mr-gate.cjs')], timeout: 15 },
       { matcher: READ_OR_BASH, hooks: [core('secret-guard.cjs')], timeout: 15 },
     ],
   };
+  if (handoffs) {
+    for (const [event, entries] of Object.entries(handoffEntries(handoffs))) (out[event] ??= []).push(...entries);
+  }
   if (pack) {
     for (const h of packManifest(pack)) {
-      const fn = async (input: unknown) => runGuard(join(ROOT, 'hooks', 'packs', pack, h.script), h.script, input, env, h.timeoutMs);
+      const run = async (input: unknown) => runGuard(join(ROOT, 'hooks', 'packs', pack, h.script), h.script, input, env, h.timeoutMs);
+      const fn = h.event === 'SubagentStart' && h.agent
+        ? async (input: unknown) => ((input as Payload | null)?.agent_type === h.agent ? run(input) : {})
+        : run;
       (out[h.event] ??= []).push({ ...(h.matcher ? { matcher: h.matcher } : {}), hooks: [fn], timeout: Math.ceil(h.timeoutMs / 1000) });
     }
   }
