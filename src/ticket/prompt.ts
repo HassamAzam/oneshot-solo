@@ -330,13 +330,17 @@ and tag each case with the passes that produced it:
 Name any pass that legitimately produced nothing in your report's notes; the ledger carries
 them into the MR's verification section. A skipped pass and a clean pass must not look the same.
 
-Write the list to \`${c.artifactsDir}/cases.json\` before you run anything — one entry per
-case: \`id\`, \`title\`, \`passes\`, \`blast\` (high / medium / low), \`precondition\`, \`steps\`,
-\`expected\` — and \`verdict\` (pass / fail / blocked / skipped) and \`note\` are added to each
-as it settles. Every \`expected\` is a concrete, observable value or message that a person
-could mark pass or fail without reading the code. Author the whole list before you execute any of it. Once you
-have seen the app's answer, an \`expected\` changes only under rule 4 below — never to match
-what the change produced.
+Write the list to \`${c.artifactsDir}/cases.json\` before anything is run. The file is a
+top-level JSON array and nothing wraps it. Each case is one object with
+a string \`id\` and a string \`title\`, then \`passes\`, \`blast\` (high / medium / low),
+\`precondition\`, \`steps\` and \`expected\`. You leave \`verdict\` and \`note\` out:
+\`solo-verify\` adds them as each case settles — \`verdict\`
+exactly one of \`pass\`, \`fail\`, \`blocked\`, \`skipped\`, lower-case, and
+\`note\`, a string. The conductor reads the verdicts from this file by those exact words, so
+the shape is not yours to vary. Every \`expected\` is a concrete, observable value or message
+that a person could mark pass or fail without reading the code. Author the whole list before
+any of it is executed. Once you have seen the app's answer, an \`expected\` changes only under
+rule 4 below — never to match what the change produced.
 
 ### Writing cases that can only fail because of the change
 
@@ -547,12 +551,20 @@ and an honest 'blocked' costs far less than a session that died mid-list.
 Record one verdict per case in \`cases.json\`, using the case's own id. A case you did not run
 is 'skipped' with the reason in its \`note\` — never a silent omission, and never a 'pass'.
 
+The file keeps its shape: a top-level JSON array, each case one object with
+a string \`id\` and a string \`title\`. To each case you add \`verdict\` —
+exactly one of \`pass\`, \`fail\`, \`blocked\`, \`skipped\`, lower-case — and
+\`note\`, a string. The conductor reads the verdicts from this file by those exact words: any
+other spelling is reported as unreadable and holds the merge.
+
 The \`note\` for a fail is ACTUAL vs EXPECTED, in that order, in one line. "Did not work" is not
 evidence, and nobody can fix against it.
 
 Batch the run: ONE Playwright script that logs in once, reuses the authenticated context, runs
 many cases in sequence, prints one \`CASE <id> PASS|FAIL <one-line evidence>\` line per case,
-and screenshots as it goes. Execute high-blast cases first, then medium, then low.
+and screenshots as it goes. That console line is your script's own output and
+is not what goes in the file: in \`cases.json\` the verdict is the lower-case word. Execute
+high-blast cases first, then medium, then low.
 
 A fail is reported, not fixed here: one \`fail:\` line per failing case, with the layer you
 judge it belongs to — one of: ${layers}. You do not change the code under test; the

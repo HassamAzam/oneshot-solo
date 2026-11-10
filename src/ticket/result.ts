@@ -5,8 +5,12 @@
  * and the merge request's facts in <iid>-result.json. Both are written by
  * model-driven agents, so every reader here tolerates a missing, half-written
  * or wrong-shaped file — and what it falls back to keeps the merge gate shut.
+ *
+ * The verdicts are what the merge gate acts on, so nothing about them is read
+ * generously: a verdict the reader cannot place is reported, never quietly
+ * taken for "not run", and no case that carries one is left out.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { artifactFiles } from '../lib/config.js';
 import type { OrchestratorResult, TicketCase, TicketResult } from './types.js';
 
@@ -17,8 +21,14 @@ export const NO_RESULT_FILE = 'solo-mr wrote no result file — assumptions, reg
 export const UNKNOWN_OPEN_FINDINGS = "the result file's openFindings is missing or not a list of strings — whether review findings were left open is unknown";
 export const UNKNOWN_REGRESSIONS = "the result file's regressions is not a list of strings — the regressions it names are unknown";
 
+export const CASES_NOT_A_LIST = 'cases.json is not a list of cases — the verdicts cannot be read';
+export const malformedCases = (n: number): string => `${n} case(s) in cases.json are malformed (no id or no title)`;
+export const unreadableVerdicts = (ids: string[]): string =>
+  `${ids.length} case(s) carry a verdict that is not pass, fail, blocked or skipped: ${ids.join(', ')}`;
+
 const NO_REASON = 'blocked with no reason given';
 const NO_VERDICT_NOTE = 'no verdict recorded';
+const UNTITLED = '(untitled)';
 const VERDICTS = new Set(['pass', 'fail', 'blocked', 'skipped']);
 
 const readJson = (file: string): unknown => {
@@ -44,28 +54,67 @@ export function parseResultFile(raw: unknown): ResultFile | null {
   };
 }
 
-/** A case whose verdict is missing or unknown counts as skipped, never as a pass. */
-export function readCases(file: string): TicketCase[] {
+const caseId = (v: unknown): string | undefined => {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return typeof v === 'string' && v.trim() ? v : undefined;
+};
+
+/**
+ * The cases of a cases file, and what about the file could not be read as
+ * written. A verdict counts in any letter case and with space around it; one
+ * that is still none of the four words leaves its case `skipped` and is named
+ * in a problem, because "FAILED" read as "not run" would let a failing change
+ * through. Every entry that is an object is kept — its position stands in for
+ * a missing id — so a case with a verdict can never fall out of the count. A
+ * file that is not there has no cases and no problem: nothing was written yet.
+ */
+export function readCaseFile(file: string): { cases: TicketCase[]; problems: string[] } {
+  if (!existsSync(file)) return { cases: [], problems: [] };
   const raw = readJson(file);
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((c): c is Record<string, unknown> => !!c && typeof c === 'object' && typeof (c as Record<string, unknown>).id === 'string' && typeof (c as Record<string, unknown>).title === 'string')
-    .map((c) => {
-      const note = typeof c.note === 'string' ? c.note : undefined;
-      const known = VERDICTS.has(String(c.verdict));
-      return {
-        id: c.id as string,
-        title: c.title as string,
-        verdict: known ? c.verdict as TicketCase['verdict'] : 'skipped',
-        ...(known ? (note !== undefined ? { note } : {}) : { note: note ?? NO_VERDICT_NOTE }),
-      };
+  if (!Array.isArray(raw)) return { cases: [], problems: [CASES_NOT_A_LIST] };
+  const cases: TicketCase[] = [];
+  const unreadable: string[] = [];
+  let malformed = 0;
+  raw.forEach((entry: unknown, at) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { malformed += 1; return; }
+    const c = entry as Record<string, unknown>;
+    const named = caseId(c.id);
+    const titled = typeof c.title === 'string' && c.title.trim() ? c.title : undefined;
+    if (named === undefined || titled === undefined) malformed += 1;
+    const id = named ?? String(at + 1);
+    const said = typeof c.verdict === 'string' ? c.verdict.trim().toLowerCase() : c.verdict;
+    const absent = said === undefined || said === null || said === '';
+    const known = typeof said === 'string' && VERDICTS.has(said);
+    if (!absent && !known) unreadable.push(id);
+    const note = typeof c.note === 'string' ? c.note : undefined;
+    const fallback = absent ? NO_VERDICT_NOTE : `verdict ${JSON.stringify(c.verdict)} is not pass, fail, blocked or skipped`;
+    cases.push({
+      id,
+      title: titled ?? UNTITLED,
+      verdict: known ? said as TicketCase['verdict'] : 'skipped',
+      ...(known ? (note !== undefined ? { note } : {}) : { note: note ?? fallback }),
     });
+  });
+  return {
+    cases,
+    problems: [...(malformed > 0 ? [malformedCases(malformed)] : []), ...(unreadable.length > 0 ? [unreadableVerdicts(unreadable)] : [])],
+  };
 }
 
-/** A blocked run needs no result file; a finished run without a usable one, or with a list it cannot read, reports a problem, which holds the merge. */
+/** The cases alone, for a reader with no use for what the file got wrong. */
+export function readCases(file: string): TicketCase[] {
+  return readCaseFile(file).cases;
+}
+
+/**
+ * A blocked run needs no result file and reports no problem. A finished run
+ * reports everything it could not read as written — the cases file, the result
+ * file, a list inside it — and each problem holds the merge.
+ */
 export function assembleResult(artifactsDir: string, iid: number, orch: OrchestratorResult): { result: TicketResult; problems: string[] } {
   const files = artifactFiles(artifactsDir, iid);
-  const cases = readCases(files.cases);
+  const read = readCaseFile(files.cases);
+  const { cases } = read;
   if (orch.outcome === 'blocked') {
     const reason = orch.reason?.trim() || NO_REASON;
     return { result: { summary: reason, blocked: reason, cases }, problems: [] };
@@ -73,10 +122,11 @@ export function assembleResult(artifactsDir: string, iid: number, orch: Orchestr
   const rawFile = readJson(files.result);
   const file = parseResultFile(rawFile);
   if (!file) {
-    return { result: { summary: 'The run finished, but solo-mr left no result file.', cases }, problems: [NO_RESULT_FILE] };
+    return { result: { summary: 'The run finished, but solo-mr left no result file.', cases }, problems: [...read.problems, NO_RESULT_FILE] };
   }
   const raw = rawFile as Record<string, unknown>;
   const problems = [
+    ...read.problems,
     ...(isStringList(raw.openFindings) ? [] : [UNKNOWN_OPEN_FINDINGS]),
     ...(raw.regressions === undefined || isStringList(raw.regressions) ? [] : [UNKNOWN_REGRESSIONS]),
   ];

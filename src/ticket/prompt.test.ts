@@ -119,3 +119,18 @@ test('agentFacts: run facts and the environment for everyone, contract lines by 
   const other = agentFacts(ctx, 'some-other-agent');
   assert.ok(other.includes('could not:') && !other.includes('commit:') && !other.includes('findings block'), 'an unknown agent gets the common lines alone');
 });
+
+test('the cases file\'s shape is stated to the agent that writes it and the agent that adds the verdicts', () => {
+  const a = stageAgents(ctx);
+  for (const name of ['solo-cases', 'solo-verify'] as const) {
+    const p = a[name].prompt;
+    assert.ok(p.includes('top-level JSON array'), `${name}: a top-level array`);
+    assert.ok(p.includes('a string `id` and a string `title`'), `${name}: id and title`);
+    assert.ok(p.includes('exactly one of `pass`, `fail`, `blocked`, `skipped`, lower-case'), `${name}: the four verdict words`);
+    assert.ok(p.includes('`note`, a string'), `${name}: the note`);
+  }
+  assert.ok(a['solo-cases'].prompt.includes('`solo-verify` adds'), 'solo-cases is told who writes the verdicts');
+  const verify = a['solo-verify'].prompt;
+  assert.ok(verify.includes('CASE <id> PASS|FAIL'));
+  assert.ok(verify.includes('is not what goes in the file'), 'the script\'s console line is not a verdict');
+});
