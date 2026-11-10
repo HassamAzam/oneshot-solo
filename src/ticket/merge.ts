@@ -21,6 +21,8 @@ export function mergeGate(result: TicketResult, mr: MergeRequest, problems: stri
   const fails = cases.filter((c) => c.verdict === 'fail');
   if (fails.length) return { merge: false, why: `${fails.length} case(s) failed: ${fails.map((c) => c.id).join(', ')}` };
   if (!cases.some((c) => c.verdict === 'pass')) return { merge: false, why: 'no case recorded a pass' };
+  const open = result.openFindings ?? [];
+  if (open.length) return { merge: false, why: `review finding(s) left open: ${open.slice(0, 3).join('; ')}` };
   const desc = (mr.description ?? '').toLowerCase();
   const unlisted = (result.regressions ?? []).filter((r) => !desc.includes(r.toLowerCase().slice(0, 40)));
   if (unlisted.length) return { merge: false, why: `regression(s) not listed in the MR: ${unlisted.join('; ')}` };

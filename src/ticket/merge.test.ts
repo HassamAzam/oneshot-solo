@@ -112,3 +112,10 @@ test('mergeNow: refused rebase, a rebase that never finishes, a refusal after re
   assert.equal((await mergeNow({ iid: 9, sha: null } as never, n.d)).merged, false);
   assert.equal(n.calls.length, 0);
 });
+
+test('mergeGate: a finding left open holds the merge and is named', () => {
+  const r = mergeGate({ ...ok, openFindings: ['[BLOCKER] apps/a.py:3 — missing permission check'] }, mr, [], 'auto');
+  assert.equal(r.merge, false);
+  assert.match(r.why, /^review finding\(s\) left open: \[BLOCKER\] apps\/a\.py:3/);
+  assert.equal(mergeGate({ ...ok, openFindings: [] }, mr, [], 'auto').merge, true);
+});

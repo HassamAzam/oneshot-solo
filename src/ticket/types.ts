@@ -5,7 +5,7 @@
 export interface TicketCase { id: string; title: string; verdict: 'pass' | 'fail' | 'blocked' | 'skipped'; note?: string }
 export interface TicketResult {
   summary: string; blocked?: string | null; branch?: string; mrIid?: number; mrUrl?: string;
-  cases?: TicketCase[]; assumptions?: string[]; regressions?: string[];
+  cases?: TicketCase[]; assumptions?: string[]; regressions?: string[]; openFindings?: string[];
 }
 
 /** `blocked` is deliberately NOT required: a required field the model must emit as null is how a stray close-tag once ended up in it (oneshot schemas.ts). */
@@ -25,6 +25,29 @@ export const RESULT_SCHEMA: Record<string, unknown> = {
     regressions: { type: 'array', items: { type: 'string' }, description: 'Failures NOT caused by this change, each also listed in the MR description.' },
   },
 };
+
+/** What the orchestrator session returns: only whether the run finished. Everything else is read from the files the agents wrote. */
+export interface OrchestratorResult { outcome: 'finished' | 'blocked'; reason?: string }
+
+export const ORCHESTRATOR_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['outcome'],
+  properties: {
+    outcome: { type: 'string', enum: ['finished', 'blocked'] },
+    reason: { type: 'string', description: "Required when blocked: the agent's own line, pasted, and what would unblock it." },
+  },
+};
+
+/** A blocked outcome with no readable reason is rejected: the ticket note needs one to say what is missing. */
+export function parseOrchestratorResult(raw: unknown): OrchestratorResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const reason = typeof o.reason === 'string' && o.reason.trim() ? o.reason : undefined;
+  if (o.outcome === 'finished') return reason ? { outcome: 'finished', reason } : { outcome: 'finished' };
+  if (o.outcome === 'blocked' && reason) return { outcome: 'blocked', reason };
+  return null;
+}
 
 const VERDICTS = new Set(['pass', 'fail', 'blocked', 'skipped']);
 export function parseTicketResult(raw: unknown): TicketResult | null {
