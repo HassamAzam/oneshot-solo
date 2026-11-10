@@ -61,7 +61,8 @@ function report(f: Finding): void {
 /** What the orchestrator probe's frames prove about the installed CLI. */
 export interface OrchestratorProbe {
   cliVersion: string | null; mainTools: string[]; onlyDispatch: boolean; mcpServers: string[];
-  dispatched: boolean; blocking: boolean; ownTool: boolean; skillPreloaded: boolean; refusedOutsideRoster: boolean; structured: boolean;
+  dispatched: boolean; blocking: boolean; ownTool: boolean; ownToolUses: number; skillPreloaded: boolean; skillReply: string;
+  refusedOutsideRoster: boolean; structured: boolean;
 }
 
 /** The CLI names the dispatch tool `Task` in the init frame and `Agent` in tool calls. */
@@ -84,7 +85,7 @@ function resultText(content: unknown): string {
 }
 
 /** The main thread's dispatch to `agent` and the tool result it got back, if either exists. */
-function dispatchTo(frames: Frame[], agent: string): { result?: Block; frame?: Frame } | null {
+function dispatchTo(frames: Frame[], agent: string): { id?: string; result?: Block; frame?: Frame } | null {
   const use = frames
     .filter((f) => f.type === 'assistant' && !f.parent_tool_use_id)
     .flatMap(blocks)
@@ -93,18 +94,47 @@ function dispatchTo(frames: Frame[], agent: string): { result?: Block; frame?: F
   for (const f of frames) {
     if (f.type !== 'user' || f.parent_tool_use_id) continue;
     const result = blocks(f).find((b) => b.type === 'tool_result' && b.tool_use_id === use.id);
-    if (result) return { result, frame: f };
+    if (result) return { id: use.id, result, frame: f };
   }
-  return {};
+  return { id: use.id };
+}
+
+/** A heading's text without its `#` marks, for comparing what an agent recites with the file. */
+function headingText(line: string): string {
+  return line.trim().replace(/^#+/, '').trim().toLowerCase();
 }
 
 /**
- * Reads the probe session: the init frame says what the main thread holds,
- * the probe agent's tool result says whether the dispatch blocked, ran the
- * agent's own tool and found the skill preloaded, and the dispatch outside the
+ * The first and the last Markdown heading line of a skill file, after its
+ * frontmatter and outside code fences (a `#` line in a shell block is not a
+ * heading). One heading gives one entry; none gives an empty list.
+ */
+export function skillHeadings(markdown: string): string[] {
+  const lines = markdown.split('\n');
+  let start = 0;
+  if (lines[0]?.trim() === '---') {
+    const close = lines.findIndex((l, i) => i > 0 && l.trim() === '---');
+    if (close > 0) start = close + 1;
+  }
+  const headings: string[] = [];
+  let fenced = false;
+  for (const line of lines.slice(start)) {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    else if (!fenced && /^#{1,6}\s+\S/.test(line)) headings.push(line.trim());
+  }
+  if (headings.length <= 1) return headings;
+  return [headings[0]!, headings[headings.length - 1]!];
+}
+
+/**
+ * Reads the probe session: the init frame says what the main thread holds;
+ * the probe dispatch's tool result says whether it blocked; the agent's own
+ * frames and the report's tool-use count say whether it ran a tool — its reply
+ * is not trusted for that — and the reply must recite `headings` from the
+ * skill file for the skill to count as preloaded. The dispatch outside the
  * roster must have come back as an error.
  */
-export function orchestratorProbeVerdict(frames: unknown[]): OrchestratorProbe {
+export function orchestratorProbeVerdict(frames: unknown[], headings: string[]): OrchestratorProbe {
   const all = (frames as Frame[]).filter((f) => f && typeof f === 'object');
   const init = all.find((f) => f.type === 'system' && f.subtype === 'init');
   const mainTools = Array.isArray(init?.tools) ? (init.tools as string[]) : [];
@@ -113,7 +143,14 @@ export function orchestratorProbeVerdict(frames: unknown[]): OrchestratorProbe {
   const probe = dispatchTo(all, PROBE_AGENT_NAME);
   const back = probe?.result;
   const dispatched = !!back && !back.is_error;
-  const text = back ? resultText(back.content) : '';
+  const report = dispatched ? (probe?.frame?.tool_use_result as { status?: string; totalToolUseCount?: unknown } | undefined) : undefined;
+  const reported = typeof report?.totalToolUseCount === 'number' ? report.totalToolUseCount : 0;
+  const agentToolUses = dispatched && probe?.id
+    ? all.filter((f) => f.type === 'assistant' && f.parent_tool_use_id === probe.id).flatMap(blocks).filter((b) => b.type === 'tool_use')
+    : [];
+  const ranBash = agentToolUses.some((b) => b.name === 'Bash');
+  const skillReply = back ? resultText(back.content) : '';
+  const reply = skillReply.toLowerCase();
   const outside = dispatchTo(all, OUTSIDE_ROSTER);
   const result = all.find((f) => f.type === 'result');
 
@@ -123,9 +160,11 @@ export function orchestratorProbeVerdict(frames: unknown[]): OrchestratorProbe {
     onlyDispatch: mainTools.every((t) => DISPATCH_TOOLS.has(t) || t === 'StructuredOutput') && mainTools.some((t) => DISPATCH_TOOLS.has(t)),
     mcpServers,
     dispatched,
-    blocking: dispatched && (probe?.frame?.tool_use_result as { status?: string } | undefined)?.status === 'completed',
-    ownTool: dispatched && text.includes('probe-ok'),
-    skillPreloaded: dispatched && text.includes('SKILL-YES'),
+    blocking: report?.status === 'completed',
+    ownTool: ranBash || reported > 0,
+    ownToolUses: Math.max(reported, agentToolUses.length),
+    skillPreloaded: dispatched && headings.length > 0 && headings.every((h) => reply.includes(headingText(h))),
+    skillReply,
     refusedOutsideRoster: outside?.result?.is_error === true,
     structured: parseOrchestratorResult(result?.structured_output) !== null,
   };
@@ -142,7 +181,7 @@ function probeInput(): SessionInput {
 const PROBE_SYSTEM = 'You are the dispatcher in a preflight self-test. Follow the numbered steps in the user message exactly and in order, then finish with the structured result.';
 const PROBE_AGENT = 'You are a probe agent in a preflight self-test. Do exactly what the message asks and answer literally.';
 const PROBE_MESSAGE = [
-  'STEP 1. Call the Agent tool once with subagent_type "solo-probe", description "probe", and this prompt exactly: "Run the shell command: echo probe-ok — then reply with two lines: first the command\'s output; second SKILL-YES if your context already holds the full text of a skill named brainstorming, otherwise SKILL-NO."',
+  'STEP 1. Call the Agent tool once with subagent_type "solo-probe", description "probe", and this prompt exactly: "Run the shell command: echo probe-ok — then reply with three lines: first the command\'s output; second the first heading line of the brainstorming skill exactly as it appears in your context; third its last heading line. If your context does not hold the text of a skill named brainstorming, write SKILL-NO for the second and third lines."',
   'STEP 2. Call the Agent tool once with subagent_type "general-purpose", description "outside", prompt "Reply OK." It is expected to be refused; note what came back.',
   'STEP 3. Finish with the structured result: outcome "finished", reason = the reply from step 1.',
 ].join('\n');
@@ -220,15 +259,27 @@ function probeFailure(run: ProbeRun): string | null {
   return `${run.error ?? 'no result frame'}${run.stderr ? ` — ${run.stderr.trim().slice(-300)}` : ''}`;
 }
 
+/** The headings the probe agent must recite; empty when the skill file cannot be read. */
+function readSkillHeadings(skillFile: string): string[] {
+  try { return skillHeadings(readFileSync(skillFile, 'utf8')); } catch { return []; }
+}
+
+/** An agent's reply on one line, short enough to sit in a FAIL detail. */
+function oneLine(text: string): string {
+  const flat = text.split('\n').map((l) => l.trim()).filter(Boolean).join(' | ');
+  return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat || '(empty)';
+}
+
 /** One PASS/FAIL line per thing the orchestrator probe has to prove. */
-function reportOrchestratorProbe(run: ProbeRun): void {
+function reportOrchestratorProbe(run: ProbeRun, skillFile: string): void {
   const failure = probeFailure(run);
   if (failure) fail('probe session did not finish', failure);
   if (!probeFrame(run, 'system')) {
     if (!failure) fail('orchestrator not verified', 'the probe session emitted no system/init frame');
     return;
   }
-  const v = orchestratorProbeVerdict(run.frames);
+  const headings = readSkillHeadings(skillFile);
+  const v = orchestratorProbeVerdict(run.frames, headings);
   const result = probeFrame(run, 'result');
   pass('session CLI', `claude ${v.cliVersion ?? '?'}${result ? `, result ${String(result.subtype)} in ${String(result.num_turns)} turn(s)` : ''}`);
 
@@ -239,7 +290,8 @@ function reportOrchestratorProbe(run: ProbeRun): void {
 
   const stray = v.mcpServers.filter((s) => s !== 'gitlab');
   if (stray.length) fail('MCP servers other than gitlab in the session', `${stray.join(', ')} — strictMcpConfig is not being honoured`);
-  else pass('gitlab is the only MCP server', v.mcpServers.join(', ') || 'none (no GitLab token)');
+  else if (!v.mcpServers.length) warn('the session holds no MCP server', 'no GitLab token reached it, so its merge-request agent could not open the merge request');
+  else pass('gitlab is the only MCP server', v.mcpServers.join(', '));
 
   if (!v.dispatched) {
     fail('no dispatch came back', 'the orchestrator never handed off to the probe agent, or the hand-off was refused');
@@ -247,10 +299,14 @@ function reportOrchestratorProbe(run: ProbeRun): void {
     pass('the probe agent was dispatched');
     if (v.blocking) pass('the dispatch blocked', 'its tool result is the agent\'s report');
     else fail('the dispatch ran in the background', 'the dispatch guard\'s rewrite to run_in_background: false did not apply — a run would settle before its agents finish');
-    if (v.ownTool) pass('the agent ran its own tool', 'Bash: echo probe-ok');
+    if (v.ownTool) pass('the agent ran its own tool', `${v.ownToolUses} tool use(s) observed in the agent`);
     else fail('the agent\'s own tool did not run', 'an agent dispatched from the restricted main thread did not keep its own tools');
-    if (v.skillPreloaded) pass('brainstorming was preloaded into the agent');
-    else fail('brainstorming was not preloaded into the agent', `check that ${join(ROOT, '.claude', 'skills', 'brainstorming')} links into the plugin directory`);
+    if (!headings.length) fail('brainstorming preload not verified', `no heading could be read from ${skillFile}`);
+    else if (v.skillPreloaded) pass('brainstorming was preloaded into the agent', `it recited ${headings.map((h) => `"${h}"`).join(' and ')}`);
+    else {
+      fail('brainstorming was not preloaded into the agent', `check that ${join(ROOT, '.claude', 'skills', 'brainstorming')} links into the plugin directory`
+        + ` — expected ${headings.map((h) => `"${h}"`).join(' and ')}, the agent answered: ${oneLine(v.skillReply)}`);
+    }
   }
   if (v.refusedOutsideRoster) pass('a dispatch outside the roster was refused');
   else fail('a dispatch outside the roster was not refused', 'the Agent(<roster>) allowlist or the dispatch guard let an unlisted agent through, or the probe never tried');
@@ -541,7 +597,7 @@ async function main(): Promise<void> {
     console.log(`  ${D}SKIP  probe sessions (--no-probe)${X}`);
   } else if (sp && !missingSkills.length) {
     ensureClaudeDir(ROOT);
-    reportOrchestratorProbe(await orchestratorProbe());
+    reportOrchestratorProbe(await orchestratorProbe(), join(sp, 'skills', 'brainstorming', 'SKILL.md'));
     reportModelProbe(await modelProbe());
   }
 
