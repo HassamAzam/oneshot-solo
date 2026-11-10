@@ -849,6 +849,15 @@ expect_allow "inside an agent it has no opinion" handoff-guard.cjs "$(dispatch_p
 expect_allow "another tool"            handoff-guard.cjs "$(bash_payload 'git status')"
 out="$(run handoff-guard.cjs '{"tool_name":"Task","tool_input":{"subagent_type":"general-purpose"}}')"
 if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then green "  PASS  deny: the tool under its old name, Task"; PASS=$((PASS+1)); else red "  FAIL  Task was not judged"; FAIL=$((FAIL+1)); fi
+expect_deny  "a dispatch that names no agent" handoff-guard.cjs '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"description":"d","prompt":"p"}}'
+expect_deny  "a payload that makes the guard throw" handoff-guard.cjs 'null'
+BIG_VALUE="$(head -c 200000 /dev/zero | tr '\0' 'x')"
+out="$(run handoff-guard.cjs "$(dispatch_payload backend-agent "\"big\":\"$BIG_VALUE\"")")"
+if printf '%s' "$out" | "$NODE" -e 'const o=JSON.parse(require("fs").readFileSync(0,"utf8")).hookSpecificOutput.updatedInput; process.exit(o.big.length===200000 && o.run_in_background===false ? 0 : 1)' 2>/dev/null; then
+    green "  PASS  rewrite: a 200 KB dispatch comes back whole"; PASS=$((PASS+1))
+else
+    red   "  FAIL  should have REWRITTEN: a 200 KB dispatch comes back whole"; FAIL=$((FAIL+1))
+fi
 expect_deny  "a payload with no tool name" handoff-guard.cjs '{"hook_event_name":"PreToolUse"}'
 expect_deny  "an unreadable payload"   handoff-guard.cjs 'not json'
 export ONESHOT_ROSTER=""

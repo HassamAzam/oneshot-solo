@@ -11,8 +11,8 @@
  *     ends the orchestrator's turn early and settles the run on a premature
  *     result. Every allowed dispatch is rewritten to run_in_background: false.
  *   - No overrides. model, effort and name are dropped from the input, so an
- *     agent runs as its own definition says, and isolation is refused because
- *     agents work in the leased worktree.
+ *     agent runs as its own definition says, and isolation is refused (and a
+ *     falsy one dropped) because agents work in the leased worktree.
  *
  * Calls from inside an agent (agent_id set) and other tools are not judged.
  *
@@ -27,7 +27,7 @@ const C = require(path.join(__dirname, '_common.cjs'));
 C.bailIfNotOneshot();
 
 const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
-const DROPPED_FIELDS = ['model', 'effort', 'name'];
+const DROPPED_FIELDS = ['model', 'effort', 'name', 'isolation'];
 
 function readRoster() {
   return (process.env.ONESHOT_ROSTER || '').split(',').map((name) => name.trim()).filter(Boolean);
@@ -49,7 +49,7 @@ try {
     );
   }
   if (!data.agent_id && DISPATCH_TOOLS.has(data.tool_name)) {
-    const input = data.tool_input || {};
+    const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
     const roster = readRoster();
     if (roster.length === 0) {
       C.event('denied_handoff', { why: 'no roster' });
@@ -57,6 +57,10 @@ try {
         'handoff-guard: this session has no roster (ONESHOT_ROSTER is empty). ' +
         'Finish with outcome "blocked" and this line as the reason — an operator has to fix the configuration.',
       );
+    }
+    if (typeof input.subagent_type !== 'string' || !input.subagent_type) {
+      C.event('denied_handoff', { why: 'no agent' });
+      C.deny(`handoff-guard: this dispatch names no agent. Dispatch one of: ${roster.join(', ')}.`);
     }
     if (!roster.includes(input.subagent_type)) {
       C.event('denied_handoff', { why: 'not on roster', subagent_type: input.subagent_type });
@@ -66,14 +70,16 @@ try {
       C.event('denied_handoff', { why: 'isolation' });
       C.deny('handoff-guard: agents work in the leased worktree. Dispatch again without `isolation`.');
     }
-    C.emit({
+    // A large rewrite does not fit the pipe in one write; exiting before it drains cuts it off.
+    // Returning here also keeps control from reaching the final allow(), which exits at once.
+    process.stdout.write(JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
         updatedInput: withoutOverrides(input),
       },
-    });
-    process.exit(0);
+    }), () => process.exit(0));
+    return;
   }
 } catch (err) {
   C.logFailure('handoff-guard', err);
