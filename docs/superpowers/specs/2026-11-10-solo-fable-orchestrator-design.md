@@ -493,11 +493,12 @@ interface HandoffRecord {
   exact: boolean;               // false when the transcript could not be read (§7.2)
   contextTokens: number;        // the CLI's figure: context size at the agent's last call
   briefChars: number; reportChars: number;
-  costUsd: number;              // apportioned estimate (§7.4)
 }
 
-interface OrchestratorUsage { turns: number; tokens: TokenCount; exact: boolean; costUsd: number }
+interface OrchestratorUsage { turns: number; tokens: TokenCount; exact: boolean }
 ```
+
+Estimated cost (§7.4) is computed when the records are read, not stored: a resumed chain's cost is known only at its last attempt.
 
 ### 7.2 Where the numbers come from
 
@@ -736,6 +737,18 @@ File and function boundaries inside the modules of §10; the exact wording of th
 content is fixed by §4–§5, and `prompt.test.ts` pins what must and must not be in them); the HTML
 of the Sessions table; whether the ledger strips the CLI's hand-back preamble from a report; how
 the digest abbreviates a long report; console line formats.
+
+## 16. Amendments made while building
+
+Dated 2026-11-11. What changed against the sections above, and why.
+
+- **§5.3** — Agent facts also name the base branch and the command that shows the run's changes, and reviewers are told the diff under review is the committed one. The ERP reviewer files fall back to the working tree's uncommitted diff when given no base, which is empty here.
+- **§6.1** — The guard also denies when its payload has no tool name and when it throws. A guard that fails open on its own error is not fail-closed.
+- **§6.5** — `openFindings` also carries one `[BLOCKER]` line for each mismatch `solo-mr`'s own checks find. A finished run whose result file has `openFindings` missing or not a list of strings (or `regressions` present and not a list of strings) gets a problem that holds the gate: "unknown" must never read as "none".
+- **§7.1** — The stored records carry no `costUsd`; cost is computed when the records are read, because a resumed chain's cost is known only at its last attempt.
+- **§7.2** — `exact` is claimed only when the transcript holds every message id the attempt's stream saw. The *other* row is an estimate when any row it is derived from is. Runs recorded before this change have no transcript paths in their stream and show estimates.
+- **§8** — A comeback carries the earlier result file as `<iid>-result.prev.json`, never under the name result assembly reads, so an earlier run's result can never be taken for the new run's.
+- **§10.9** — Doctor's probe observes the agent's tool use in the frames, and compares the agent's reply with the first and last heading of the real `brainstorming/SKILL.md`. The one-turn model check uses a neutral agent definition, because the real orchestrator prompt dispatches and would end the one-turn session at its turn cap.
 
 ## Appendix A — shapes recorded on 2026-11-10 (SDK 0.3.296, CLI 2.1.296)
 

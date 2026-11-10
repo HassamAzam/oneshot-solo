@@ -12,7 +12,7 @@
  * outside.
  *
  * A whole-dir symlink of the context repo's `.claude` cannot do it, because the
- * pipeline skills (ship-ticket, local-browser-verify, …) describe THIS system
+ * pipeline skills (local-browser-verify, bug-reproduction, …) describe THIS system
  * and live in THIS repo — a fresh
  * clone has to carry them, and writing them into the context repo would make
  * Oneshot's own method something you have to remember to install next to it. So

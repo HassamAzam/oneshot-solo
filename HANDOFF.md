@@ -1,7 +1,7 @@
 # Handoff — running Oneshot Solo
 
 Takes a GitLab ticket from `Loop` to a merged (or reviewable) MR with nobody watching: one
-conductor, one Claude session per ticket. The run ends at the merge; deploying stays a
+conductor, one orchestrator session per ticket that hands the work to agents. The run ends at the merge; deploying stays a
 person's job. [README.md](README.md) explains the design; this page is how to operate it.
 
 ## Standing authorization
@@ -24,7 +24,9 @@ at `Needs Human` is not one of those: read the ticket note, fix the cause, carry
    VPN black-holes: `NODE_OPTIONS="--require $PWD/scripts/ipv4-dns.cjs" npm install`.
 2. **Sign in as yourself.** `claude login`. The session bills to whoever is signed in;
    `npm run doctor` prints the account's email under *Claude auth*.
-3. **Superpowers.** `claude plugin install superpowers`. Boot refuses without it.
+3. **Superpowers.** `claude plugin install superpowers`. Boot refuses without it: Solo links
+   its `brainstorming` and `writing-plans` skills into the agents that use them (the plugin
+   itself is never loaded into a session).
 4. **Your clone of the project**, at the default `~/Documents/<name>` unless `.env` says
    otherwise: `git clone git@gitlab.arbisoft.com:arbisoft/erp.git ~/Documents/erp`. It must
    be installed (venv, `node_modules`, `collectstatic` done) — worktrees borrow from it.
@@ -34,7 +36,7 @@ at `Needs Human` is not one of those: read the ticket note, fix the cause, carry
    git clone <this repo> ~/Documents/oneshot-solo && cd ~/Documents/oneshot-solo
    npm install
    npm run setup      # GITLAB_REPO_URL, token, clone path, optional test login → .env (0600)
-   npm run doctor     # must end "0 failed"; the probe spends one turn
+   npm run doctor     # must end "0 failed"; the probe sessions spend a few turns
    ```
 
    Rather keep the token out of the repo? `npm run token:set` writes
@@ -69,7 +71,12 @@ npm run report -- 8420           # one run as a single HTML file
 ```
 
 `state/runs/<iid>/` holds `run.json`, the transcripts (`transcripts/ticket-lap<n>.jsonl`)
-and what the session wrote: `<iid>-design.md`, `<iid>-plan.md`, `cases.json`, screenshots.
+and, under `artifacts/`, what the run wrote: `<iid>-ticket.md` (the ticket, written by the
+conductor for the agents to read), `<iid>-repro.md` (Bug runs), `<iid>-design.md`,
+`<iid>-plan.md`, `cases.json`, `<iid>-verify.md`, `<iid>-handoffs.md` (the ledger: every
+brief and report, in order), `<iid>-result.json` (written by `solo-mr`) and screenshots.
+Each attempt's page has a **Sessions** table with one row per session, orchestrator and
+handoffs, and a handoff row opens to its brief and report.
 The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — not merged:
 <why>", or "Oneshot stopped: **<why>**".
 
@@ -77,7 +84,7 @@ The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — n
 
 | what you see | what it is | what to do |
 |---|---|---|
-| `Needs Human` on the ticket, journal `blocked` | the session set `blocked`, hit `[ACTION REQUIRED]`, ran out of turns without an MR, or the machinery failed twice | read the note's reason, fix it (ticket text, environment, config), then swap `Needs Human` back for `Loop` or `npm start -- --ticket <iid>` |
+| `Needs Human` on the ticket, journal `blocked` | the orchestrator finished `blocked` with an agent's own line as the reason, hit `[ACTION REQUIRED]`, ran out of turns without an MR, or the machinery failed twice | read the note's reason, fix it (ticket text, environment, config), then swap `Needs Human` back for `Loop` or `npm start -- --ticket <iid>` |
 | `parked after a subscription usage limit until …` in the log; `state/PAUSE-QUOTA` | the subscription hit its limit; the run ended `aborted` | nothing. It clears at the reset time and the ticket resumes from its journal on the next tick |
 | `GitLab unreachable — network breaker OPEN`, then `tick  holding — network …` in the log; `state/PAUSE-NETWORK` | GitLab unreachable — almost always the VPN | reconnect. The breaker probes with backoff and resumes by itself |
 
@@ -86,63 +93,84 @@ then summarises; `rm state/PAUSE` to resume) and Ctrl-C (once: the session is wi
 ends `aborted`, resumable with `--ticket`; twice: exit now, resumed on the next boot).
 `npm run reap` removes worktrees whose MR merged.
 
+## Sending a ticket back
+
+Swap `Needs Human` or `In Review` for `Loop` and the ticket carries on from its earlier run rather than starting over. The conductor copies the
+earlier run's artifacts into the new run: design, plan, cases, the ledger and screenshots,
+and the earlier result file under the name `<iid>-result.prev.json`, so it can never be
+read as the new run's result. It writes the ticket file again from the ticket as it is now,
+records `continues` (the earlier run id) and `earlier` (how it ended) in the new journal,
+and the orchestrator starts from a digest of the ledger. Edit the ticket first if the
+reason it stopped was the ticket. A ticket whose earlier merge request was merged starts
+fresh, with a new branch and nothing carried.
+
 ## The first live run
 
-No ticket has run live on Solo yet. Before the first one, set `merge.mode` to `"manual"` in
-`config/project.json`, and keep it there until you have read one dashboard page end to end.
-Pick a small ticket, then:
+No ticket has run live on the orchestrator yet. Before the first one, set `merge.mode` to
+`"manual"` in `config/project.json`, and keep it there until you have read one dashboard
+page end to end. Pick a small ticket, then:
 
 ```sh
-npm run doctor                     # 0 failed, the Superpowers section all PASS
+npm run doctor                     # 0 failed, the Orchestrator section all PASS
 npm start -- --ticket <small iid>
 npm run dashboard                  # open /run/<iid>
 ```
 
 Check, on that page and the ticket:
 
-- [ ] **Checkpoints reached** — rows for `superpowers:brainstorming`,
-      `superpowers:writing-plans`, and the MR being opened, in that order, with
-      `<iid>-design.md` and `<iid>-plan.md` under `/artifacts/<iid>/`.
-- [ ] **Turns against the cap** — the attempt header shows turns and duration; well under
-      `ONESHOT_MAX_TURNS` (600) and `ONESHOT_TIMEOUT_MIN` (240). Note any context-compaction
-      rows.
-- [ ] **Brainstorming self-approved** — no long gap after the brainstorming checkpoint
-      (the per-entry elapsed times show it), no idle-watchdog abort, and the design file
-      lists its assumptions instead of asking questions.
+- [ ] **The orchestrator's row is small** — a few percent of the run's weighted tokens
+      (the header's orchestrator share, and `orch%` in `npm run status`).
+- [ ] **Every handoff row has exact tokens** — no `~` on any count. A `~` means that
+      session's transcript could not be read or was incomplete.
+- [ ] **The rows add up** — they sum to the total, and *other* (compaction and the CLI's
+      helper calls) is small.
+- [ ] **One commit per plan step** — one `step <n>:` commit per implement handoff, visible
+      as `git:` lines in the ledger (`<iid>-handoffs.md`, linked from the page).
+- [ ] **Reviewers dispatched together** — the review rows start within the same second.
+- [ ] **Guard denials 0** — the header count. A denial is a dispatch the guard refused;
+      read the ledger for what the orchestrator tried.
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
       `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
       draft. A problem here is named in the ticket note.
 - [ ] **Merge gate verdict** — with `manual` the note reads "not merged: merge.mode is
       manual". Read the rest of the gate yourself: at least one case passed, none failed,
-      regressions listed in the MR. That is the verdict `auto` would have acted on.
+      no review finding left open, regressions listed in the MR. That is the verdict `auto`
+      would have acted on.
 
 Only then switch `merge.mode` back to `"auto"`.
 
-## If the plugin hook does not fire
+## If the orchestrator probe fails
 
-`npm run doctor`'s *Superpowers* section runs a one-turn probe session and reports whether
-the plugin loaded, whether its skills appear as `superpowers:*`, and whether its
-SessionStart hook injected "You have superpowers". When the hook did not fire, add
+`npm run doctor`'s *Orchestrator* section first checks that the superpowers plugin
+directory holds the two skills Solo links in. Unless you pass `--no-probe` it then runs one
+real short session built from a run's own options on Haiku, with a probe agent and one
+dispatch outside the roster, and one turn on the orchestrator's model. It spends
+subscription turns. Each line, and what a FAIL means:
 
-```
-ONESHOT_SUPERPOWERS_INJECT=1
-```
+| line | if it FAILs |
+|---|---|
+| `probe session did not finish` | the session errored or sat silent for three minutes; the detail has the error and the CLI's stderr. Check `claude login` and the network |
+| `main thread holds only the dispatch tool` | `main thread holds tools beyond dispatch`: the tools list is not being honoured and the orchestrator could do work itself. `main thread has no dispatch tool`: it cannot hand anything off. Either way a run would be wrong: `npm install` for the pinned SDK |
+| `gitlab is the only MCP server` | another server is in the session: `strictMcpConfig` is not being honoured. A WARN that the session holds no MCP server means no GitLab token reached it, so `solo-mr` could not open the merge request |
+| `the probe agent was dispatched` | the orchestrator never handed off, or the hand-off was refused |
+| `the dispatch blocked` | the dispatch ran in the background: the guard's rewrite to a blocking call did not apply, and a run would settle before its agents finish. Run `npm run hooks:verify` |
+| `the agent ran its own tool` | an agent dispatched from the restricted main thread lost its own tools |
+| `brainstorming was preloaded into the agent` | the agent did not recite the skill file's first and last heading. Check that `.claude/skills/brainstorming` links into the plugin directory (the conductor re-composes `.claude` at boot) |
+| `a dispatch outside the roster was refused` | the allowlist or the guard let an unlisted agent through |
+| `structured result returned` | the orchestrator settled without its structured result |
+| `orchestrator model … accepted` | the configured model is not accepted: set `ONESHOT_MODEL` to one this account can use |
 
-to `.env`: the session then appends the plugin's `using-superpowers` intro to its system
-prompt, which is all the hook injects. Re-run `npm run doctor`; it reports the fallback as
-on. If the plugin did not load at all, set `ONESHOT_SUPERPOWERS_PATH` to the plugin dir
-(the one holding `skills/brainstorming/SKILL.md`).
+If the plugin directory is not found, set `ONESHOT_SUPERPOWERS_PATH` to it (the one holding
+`skills/brainstorming/SKILL.md`).
 
-## Status (2026-10-14)
+## Status (2026-11-11)
 
-- **Tests:** `npm test` 273/273; `bash scripts/verify-hooks.sh` 170 hook cases, 0 failed;
+- **Tests:** `npm test` 354/354; `bash scripts/verify-hooks.sh` 191 hook cases, 0 failed;
   `npm run check` clean.
-- **Doctor on the operator desk:** 0 failed, 2 warnings — the GitLab token lives in `.env`
-  (`npm run token:set` moves it out), and the protected branch `main` named in
-  `config/project.json` is absent from the project.
-- **Live probe:** the superpowers plugin loaded, its skills appear namespaced as
-  `superpowers:*`, its SessionStart hook fired, on Claude Code CLI 2.1.296.
-- **No ticket has run live yet.** The first live run is the ticket number typed into the
-  dashboard, or `npm start -- --ticket <small iid>`, with `merge.mode: "manual"` until one
-  dashboard page has been read end to end (*The first live run*, above).
+- **The orchestrator is built and tested offline.** The orchestrator probe in `npm run doctor`
+  has not been run against this desk's subscription for this change, and no ticket has run
+  live on it.
+- **The first live run** is the ticket number typed into the dashboard, or
+  `npm start -- --ticket <small iid>`, with `merge.mode: "manual"` until one dashboard page
+  has been read end to end (*The first live run*, above).
 - **Rotate the GitLab token** if the implementation transcripts are ever shared.

@@ -1,5 +1,7 @@
 # Oneshot Solo — Fable as the lead: a context handler that dispatches agents
 
+> **Superseded** by [2026-11-10-solo-fable-orchestrator-design.md](./2026-11-10-solo-fable-orchestrator-design.md). Kept for its history.
+
 One conductor. One label. One session per ticket — and that session only carries context between
 the agents that do the work.
 

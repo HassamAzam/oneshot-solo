@@ -76,7 +76,7 @@ test('the composed .claude is re-asserted before every attempt', async () => {
     ensureRunDirs(10); writeJournal({ runId: 'r-10', iid: 10, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'running', pid: process.pid, phases: [] });
     const composedAtSpawn: boolean[] = [];
     await attemptLoop({ ...base, iid: 10, runId: 'r-10', worktree: wt } as never, async (input) => {
-      composedAtSpawn.push(existsSync(join(wt, '.claude', 'skills', 'ship-ticket')));
+      composedAtSpawn.push(existsSync(join(wt, '.claude', 'skills', 'local-browser-verify')));
       // The session wipes the composition (a `git clean -fdx`, say) and then dies.
       if (input.lap === 0) { rmSync(join(wt, '.claude'), { recursive: true, force: true }); return out('infra', { error: 'stalled' }) as never; }
       return out('ok') as never;
