@@ -817,6 +817,48 @@ printf 'one\ntwo\nthree\n' > "$CHURN_DIR/small.js"
 expect_allow "Write shrinks a tiny file"                churn-guard.cjs "$(churn_payload "$CHURN_DIR/small.js" 'x')"
 expect_allow "Edit is never judged"                     churn-guard.cjs '{"tool_name":"Edit","tool_input":{"file_path":"'"$CHURN_DIR"'/big.js","old_string":"line 1","new_string":"x"}}'
 
+# dispatch_payload <subagent_type> [extra tool_input fields as JSON] [agent_id]
+dispatch_payload() {
+    local extra="${2:+,$2}" inside="${3:+,\"agent_id\":\"$3\"}"
+    printf '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"subagent_type":"%s","description":"d","prompt":"p"%s}%s}' "$1" "$extra" "$inside"
+}
+
+# expect_rewrite <label> <hook> <json> — allowed, made a blocking call, model/effort/name gone, the prompt kept
+expect_rewrite() {
+    local out; out="$(run "$2" "$3")"
+    if printf '%s' "$out" | grep -q '"permissionDecision":"allow"' \
+        && printf '%s' "$out" | grep -q '"run_in_background":false' \
+        && printf '%s' "$out" | grep -q '"prompt":"p"' \
+        && ! printf '%s' "$out" | grep -q -E '"(model|effort|name)"'; then
+        green "  PASS  rewrite: $1"; PASS=$((PASS+1))
+    else
+        red   "  FAIL  should have REWRITTEN: $1"; FAIL=$((FAIL+1))
+    fi
+}
+
+echo
+echo "handoff-guard"
+export ONESHOT_ROSTER="solo-design,solo-plan,backend-agent"
+expect_rewrite "a roster agent: blocking, overrides dropped" \
+                                       handoff-guard.cjs "$(dispatch_payload backend-agent '"model":"opus","effort":"max","name":"x","run_in_background":true')"
+expect_rewrite "a bare roster dispatch is made blocking" handoff-guard.cjs "$(dispatch_payload solo-design)"
+expect_deny  "general-purpose is not on the roster" handoff-guard.cjs "$(dispatch_payload general-purpose)"
+expect_deny  "a composed agent that is not on the roster" handoff-guard.cjs "$(dispatch_payload mr-review-agent)"
+expect_deny  "isolation"               handoff-guard.cjs "$(dispatch_payload backend-agent '"isolation":"worktree"')"
+expect_allow "inside an agent it has no opinion" handoff-guard.cjs "$(dispatch_payload general-purpose '' a467f989)"
+expect_allow "another tool"            handoff-guard.cjs "$(bash_payload 'git status')"
+out="$(run handoff-guard.cjs '{"tool_name":"Task","tool_input":{"subagent_type":"general-purpose"}}')"
+if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then green "  PASS  deny: the tool under its old name, Task"; PASS=$((PASS+1)); else red "  FAIL  Task was not judged"; FAIL=$((FAIL+1)); fi
+expect_deny  "a payload with no tool name" handoff-guard.cjs '{"hook_event_name":"PreToolUse"}'
+expect_deny  "an unreadable payload"   handoff-guard.cjs 'not json'
+export ONESHOT_ROSTER=""
+expect_deny  "an empty roster denies"  handoff-guard.cjs "$(dispatch_payload backend-agent)"
+export ONESHOT_ROSTER="solo-design,solo-plan,backend-agent"
+SAVED_PHASE="$ONESHOT_PHASE"; unset ONESHOT_PHASE
+expect_allow "inert without ONESHOT_PHASE" handoff-guard.cjs "$(dispatch_payload general-purpose)"
+export ONESHOT_PHASE="$SAVED_PHASE"
+unset ONESHOT_ROSTER
+
 rm -rf "$ONESHOT_WORKTREE"
 
 echo
