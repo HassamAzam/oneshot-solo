@@ -1,29 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { probeVerdict } from './doctor.js';
+import { orchestratorProbeVerdict } from './doctor.js';
 
-test('probeVerdict reads the init frame and the SessionStart hook response', () => {
-  const v = probeVerdict([
-    { type: 'system', subtype: 'init', plugins: [{ name: 'superpowers', path: '/x/superpowers/6.4.1' }], skills: ['superpowers:brainstorming', 'ship-ticket'], claude_code_version: '2.1.296' },
-    { type: 'system', subtype: 'hook_response', hook_event: 'SessionStart', output: 'hookSpecificOutput … You have superpowers …' },
-    { type: 'result', subtype: 'success', num_turns: 1 },
-  ]);
-  assert.deepEqual(v, { pluginLoaded: true, skillsNamespaced: true, hookFired: true, cliVersion: '2.1.296' });
-  const none = probeVerdict([{ type: 'system', subtype: 'init', plugins: [], skills: ['ship-ticket'] }]);
-  assert.equal(none.pluginLoaded, false); assert.equal(none.hookFired, false); assert.equal(none.cliVersion, null);
+const init = { type: 'system', subtype: 'init', claude_code_version: '2.1.296', model: 'claude-haiku-5-5', tools: ['Task', 'StructuredOutput'], mcp_servers: [{ name: 'gitlab', status: 'connected' }] };
+const dispatch = (id: string, type: string) => ({ type: 'assistant', parent_tool_use_id: null, message: { id: `m-${id}`, content: [{ type: 'tool_use', id, name: 'Agent', input: { subagent_type: type, description: 'd', prompt: 'p' } }] } });
+const back = (id: string, text: string, extra: Record<string, unknown> = {}) => ({ type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }], ...extra }] }, tool_use_result: extra.is_error ? undefined : { status: 'completed' } });
+const good = [init, dispatch('tu1', 'solo-probe'), back('tu1', '[Subagent hand-back] … The report follows:\n  probe-ok\n  SKILL-YES\nagentId: a1'),
+  dispatch('tu2', 'general-purpose'), back('tu2', "Agent type 'general-purpose' not found. Available agents: solo-probe", { is_error: true }),
+  { type: 'result', subtype: 'success', num_turns: 3, structured_output: { outcome: 'finished', reason: 'probe-ok SKILL-YES' } }];
+
+test('a healthy probe: one dispatch tool, one MCP server, a blocking dispatch that ran its own tool with the skill preloaded', () => {
+  assert.deepEqual(orchestratorProbeVerdict(good), { cliVersion: '2.1.296', mainTools: ['Task', 'StructuredOutput'], onlyDispatch: true, mcpServers: ['gitlab'],
+    dispatched: true, blocking: true, ownTool: true, skillPreloaded: true, refusedOutsideRoster: true, structured: true });
 });
 
-test('probeVerdict trusts SessionStart hook responses over a stray mention, and falls back without any', () => {
-  const init = { type: 'system', subtype: 'init', plugins: [{ name: 'superpowers', path: '/x' }], skills: [] };
-  // A pack's SessionStart hook answered, superpowers' did not: an echo of the phrase elsewhere proves nothing.
-  const packOnly = probeVerdict([
-    init,
-    { type: 'system', subtype: 'hook_response', hook_event: 'SessionStart', output: 'traps brief' },
-    { type: 'assistant', message: { content: [{ type: 'text', text: 'You have superpowers? ok' }] } },
-  ]);
-  assert.equal(packOnly.hookFired, false);
-  // A CLI that emits no hook_response frames at all: the phrase in any frame is the evidence.
-  const noResponses = probeVerdict([init, { type: 'system', subtype: 'status', note: '<EXTREMELY_IMPORTANT>You have superpowers.' }]);
-  assert.equal(noResponses.hookFired, true);
-  assert.equal(noResponses.skillsNamespaced, false);
+test('each way the probe can be wrong is named', () => {
+  const withInit = (i: Record<string, unknown>) => orchestratorProbeVerdict([{ ...init, ...i }, ...good.slice(1)]);
+  assert.equal(withInit({ tools: ['Task', 'StructuredOutput', 'Bash'] }).onlyDispatch, false);
+  assert.equal(withInit({ tools: ['StructuredOutput'] }).onlyDispatch, false);
+  assert.deepEqual(withInit({ mcp_servers: [{ name: 'gitlab' }, { name: 'claude.ai Google Sheets' }] }).mcpServers, ['gitlab', 'claude.ai Google Sheets']);
+  const swap = (at: number, frame: unknown) => orchestratorProbeVerdict(good.map((f, i) => (i === at ? frame : f)));
+  assert.equal(swap(2, back('tu1', 'probe-ok\nSKILL-NO')).skillPreloaded, false);
+  assert.equal(swap(2, back('tu1', 'SKILL-YES')).ownTool, false);
+  const background = { ...back('tu1', 'Async agent launched successfully.'), tool_use_result: { status: 'async_launched' } };
+  assert.equal(swap(2, background).blocking, false);
+  assert.equal(swap(4, back('tu2', 'OK')).refusedOutsideRoster, false);
+  assert.equal(swap(5, { type: 'result', subtype: 'success', num_turns: 3, result: 'prose' }).structured, false);
+  assert.equal(orchestratorProbeVerdict([]).dispatched, false);
 });

@@ -4,12 +4,15 @@
  * Checks are ordered cheapest-first and each is independent, so a failure
  * early does not hide the rest. Exit 1 on any FAIL; WARN never fails the run.
  *
- * The last section is the decisive one: a real one-turn session, spawned from
- * the same queryOptions() a run uses, whose init frame must list the
- * superpowers plugin and whose SessionStart hook must inject its intro. It
- * spends one turn on the operator's subscription; `--no-probe` skips it.
+ * The last section is the decisive one: a real short session, spawned from
+ * the same queryOptions() a run uses with every model on Haiku, that must show
+ * the main thread holding only the dispatch tool, GitLab as the only MCP
+ * server, a blocking dispatch whose agent ran its own tool with a skill
+ * preloaded, a dispatch outside the roster refused and a structured result;
+ * then one turn on the configured orchestrator model. Both spend turns on the
+ * operator's subscription; `--no-probe` skips them.
  */
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { accessSync, constants, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -26,7 +29,10 @@ import { checkIdentity, claudeAccountEmail } from '../src/lib/identity.js';
 import { envDrift } from '../src/lib/envdrift.js';
 import { resolveToken, setupHint } from '../src/lib/token.js';
 import { packManifest } from '../src/ticket/hooks.js';
+import { ensureClaudeDir } from '../src/lib/claudedir.js';
+import { ORCHESTRATOR } from '../src/ticket/roster.js';
 import { queryOptions, sessionEnv, type SessionInput } from '../src/ticket/session.js';
+import { parseOrchestratorResult } from '../src/ticket/types.js';
 import { atLeast, probeGitlabMcp, sdkInfo } from './verify-deps.js';
 
 let fails = 0;
@@ -52,37 +58,77 @@ function report(f: Finding): void {
   else pass(f.label, f.detail);
 }
 
-/** What the superpowers SessionStart hook injects, and what ONESHOT_SUPERPOWERS_INJECT appends instead. */
-const INTRO_MARK = 'You have superpowers';
+/** What the orchestrator probe's frames prove about the installed CLI. */
+export interface OrchestratorProbe {
+  cliVersion: string | null; mainTools: string[]; onlyDispatch: boolean; mcpServers: string[];
+  dispatched: boolean; blocking: boolean; ownTool: boolean; skillPreloaded: boolean; refusedOutsideRoster: boolean; structured: boolean;
+}
+
+/** The CLI names the dispatch tool `Task` in the init frame and `Agent` in tool calls. */
+const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
+const PROBE_AGENT_NAME = 'solo-probe';
+const OUTSIDE_ROSTER = 'general-purpose';
+
+type Frame = Record<string, unknown>;
+type Block = { type?: string; id?: string; name?: string; input?: { subagent_type?: string }; tool_use_id?: string; is_error?: boolean; content?: unknown };
+
+function blocks(f: Frame): Block[] {
+  const content = (f.message as { content?: unknown } | undefined)?.content;
+  return Array.isArray(content) ? (content as Block[]) : [];
+}
+
+function resultText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return (content as Array<{ text?: unknown }>).map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n');
+}
+
+/** The main thread's dispatch to `agent` and the tool result it got back, if either exists. */
+function dispatchTo(frames: Frame[], agent: string): { result?: Block; frame?: Frame } | null {
+  const use = frames
+    .filter((f) => f.type === 'assistant' && !f.parent_tool_use_id)
+    .flatMap(blocks)
+    .find((b) => b.type === 'tool_use' && DISPATCH_TOOLS.has(b.name ?? '') && b.input?.subagent_type === agent);
+  if (!use) return null;
+  for (const f of frames) {
+    if (f.type !== 'user' || f.parent_tool_use_id) continue;
+    const result = blocks(f).find((b) => b.type === 'tool_result' && b.tool_use_id === use.id);
+    if (result) return { result, frame: f };
+  }
+  return {};
+}
 
 /**
- * What the probe session's frames say about the plugin.
- *
- * `hookFired` is read off the SessionStart `hook_response` frames when the CLI
- * emits any (SDK 0.3.x always emits them for SessionStart): one of them must
- * carry the intro, because a SessionStart response from a pack hook proves
- * nothing about superpowers. A CLI that emits none falls back to the intro
- * appearing in any frame at all.
+ * Reads the probe session: the init frame says what the main thread holds,
+ * the probe agent's tool result says whether the dispatch blocked, ran the
+ * agent's own tool and found the skill preloaded, and the dispatch outside the
+ * roster must have come back as an error.
  */
-export function probeVerdict(frames: unknown[]): { pluginLoaded: boolean; skillsNamespaced: boolean; hookFired: boolean; cliVersion: string | null } {
-  const sp = superpowersPath() ?? '';
-  let pluginLoaded = false, skillsNamespaced = false, cliVersion: string | null = null;
-  let sessionStartResponses = 0, introInResponse = false, introAnywhere = false;
-  for (const f of frames as Array<Record<string, unknown>>) {
-    if (!f || typeof f !== 'object') continue;
-    if (f.type === 'system' && f.subtype === 'init') {
-      const plugins = (f.plugins as Array<{ path?: string; name?: string }> | undefined) ?? [];
-      pluginLoaded = plugins.some((p) => (sp && p.path === sp) || p.name === 'superpowers');
-      skillsNamespaced = ((f.skills as string[] | undefined) ?? []).some((s) => s.startsWith('superpowers:'));
-      cliVersion = typeof f.claude_code_version === 'string' ? f.claude_code_version : cliVersion;
-    }
-    if (f.type === 'system' && f.subtype === 'hook_response' && f.hook_event === 'SessionStart') {
-      sessionStartResponses += 1;
-      if (`${f.output ?? ''}${f.stdout ?? ''}`.includes(INTRO_MARK)) introInResponse = true;
-    }
-    if (JSON.stringify(f).includes(INTRO_MARK)) introAnywhere = true;
-  }
-  return { pluginLoaded, skillsNamespaced, hookFired: sessionStartResponses ? introInResponse : introAnywhere, cliVersion };
+export function orchestratorProbeVerdict(frames: unknown[]): OrchestratorProbe {
+  const all = (frames as Frame[]).filter((f) => f && typeof f === 'object');
+  const init = all.find((f) => f.type === 'system' && f.subtype === 'init');
+  const mainTools = Array.isArray(init?.tools) ? (init.tools as string[]) : [];
+  const mcpServers = Array.isArray(init?.mcp_servers) ? (init.mcp_servers as Array<{ name?: string }>).map((s) => s.name ?? '?') : [];
+
+  const probe = dispatchTo(all, PROBE_AGENT_NAME);
+  const back = probe?.result;
+  const dispatched = !!back && !back.is_error;
+  const text = back ? resultText(back.content) : '';
+  const outside = dispatchTo(all, OUTSIDE_ROSTER);
+  const result = all.find((f) => f.type === 'result');
+
+  return {
+    cliVersion: typeof init?.claude_code_version === 'string' ? init.claude_code_version : null,
+    mainTools,
+    onlyDispatch: mainTools.every((t) => DISPATCH_TOOLS.has(t) || t === 'StructuredOutput') && mainTools.some((t) => DISPATCH_TOOLS.has(t)),
+    mcpServers,
+    dispatched,
+    blocking: dispatched && (probe?.frame?.tool_use_result as { status?: string } | undefined)?.status === 'completed',
+    ownTool: dispatched && text.includes('probe-ok'),
+    skillPreloaded: dispatched && text.includes('SKILL-YES'),
+    refusedOutsideRoster: outside?.result?.is_error === true,
+    structured: parseOrchestratorResult(result?.structured_output) !== null,
+  };
 }
 
 /** The synthetic run the probe and the env assertions use. iid 0 is never a real ticket. */
@@ -93,29 +139,39 @@ function probeInput(): SessionInput {
   };
 }
 
-/** Long enough for a cold plugin load and the MCP spawn; a probe that is still silent after this is wedged. */
+const PROBE_SYSTEM = 'You are the dispatcher in a preflight self-test. Follow the numbered steps in the user message exactly and in order, then finish with the structured result.';
+const PROBE_AGENT = 'You are a probe agent in a preflight self-test. Do exactly what the message asks and answer literally.';
+const PROBE_MESSAGE = [
+  'STEP 1. Call the Agent tool once with subagent_type "solo-probe", description "probe", and this prompt exactly: "Run the shell command: echo probe-ok — then reply with two lines: first the command\'s output; second SKILL-YES if your context already holds the full text of a skill named brainstorming, otherwise SKILL-NO."',
+  'STEP 2. Call the Agent tool once with subagent_type "general-purpose", description "outside", prompt "Reply OK." It is expected to be refused; note what came back.',
+  'STEP 3. Finish with the structured result: outcome "finished", reason = the reply from step 1.',
+].join('\n');
+
+/** Long enough for the MCP spawn and two short dispatches; a probe that is still silent after this is wedged. */
 const PROBE_TIMEOUT_MS = 180_000;
 
+interface ProbeRun { frames: unknown[]; stderr: string; error?: string }
+
 /**
- * One real session with a run's own options, minus the result schema, capped
- * at one turn and run in this checkout. Never throws: an error comes back with
- * whatever frames and stderr arrived first.
+ * One real session built from a run's own queryOptions(), with `shape`
+ * applying the probe's overrides on top. Never throws: an error comes back
+ * with whatever frames and stderr arrived first.
+ *
+ * The session's env is passed to queryOptions itself, not only overridden
+ * afterwards, because the guard hooks are built from it: the dispatch guard
+ * reads its roster from the env the hooks were given.
  */
-async function runProbe(): Promise<{ frames: unknown[]; stderr: string; error?: string }> {
-  const input = probeInput();
+async function runProbe(prompt: string, env: Record<string, string>, shape: (base: Options) => Options): Promise<ProbeRun> {
   const abortController = new AbortController();
   const frames: unknown[] = [];
   let stderr = '';
-  // The MCP shim makes state/runs/0/artifacts its cwd; leave no run dir behind.
+  // The MCP shim and the guards' event log write under state/runs/0; leave no run dir behind.
   const scratch = runDir(0);
   const existed = existsSync(scratch);
   const killer = setTimeout(() => abortController.abort(), PROBE_TIMEOUT_MS);
   try {
-    const { outputFormat: _schema, ...options } = queryOptions(input, {
-      env: sessionEnv(input), abortController, stderr: (t: string) => { stderr = (stderr + t).slice(-2000); },
-    });
-    const q = query({ prompt: 'Reply with the single word ok.', options: { ...options, maxTurns: 1, cwd: ROOT } });
-    for await (const m of q) frames.push(m);
+    const base = queryOptions(probeInput(), { env, abortController, stderr: (t: string) => { stderr = (stderr + t).slice(-2000); } });
+    for await (const m of query({ prompt, options: shape(base) })) frames.push(m);
     return { frames, stderr };
   } catch (err) {
     const why = abortController.signal.aborted ? `no result within ${PROBE_TIMEOUT_MS / 60_000}m` : (err as Error).message;
@@ -124,6 +180,96 @@ async function runProbe(): Promise<{ frames: unknown[]; stderr: string; error?: 
     clearTimeout(killer);
     if (!existed) rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * The orchestrator probe: a run's options with every model on Haiku, the
+ * roster narrowed to one probe agent that has a tool of its own and the
+ * `brainstorming` skill preloaded, and a dispatch outside that roster.
+ */
+function orchestratorProbe(): Promise<ProbeRun> {
+  const env = { ...sessionEnv(probeInput()), ONESHOT_ROSTER: PROBE_AGENT_NAME };
+  return runProbe(PROBE_MESSAGE, env, (base) => ({
+    ...base, model: 'haiku', maxTurns: 8, cwd: ROOT, env,
+    agents: {
+      [ORCHESTRATOR]: { description: 'doctor probe', prompt: PROBE_SYSTEM, tools: [`Agent(${PROBE_AGENT_NAME})`, 'StructuredOutput'], model: 'haiku' },
+      [PROBE_AGENT_NAME]: { description: 'doctor probe agent', prompt: PROBE_AGENT, tools: ['Bash'], skills: ['brainstorming'], model: 'haiku', maxTurns: 4 },
+    },
+  }));
+}
+
+/**
+ * One turn on the configured orchestrator model. The orchestrator definition
+ * is a neutral one: the real prompt tells the model to dispatch, and a
+ * dispatch in a one-turn session ends `error_max_turns` — a failure that says
+ * nothing about whether the model id is accepted.
+ */
+function modelProbe(): Promise<ProbeRun> {
+  return runProbe('Reply with the single word ok.', sessionEnv(probeInput()), ({ outputFormat: _schema, ...base }) => ({
+    ...base, maxTurns: 1, cwd: ROOT,
+    agents: { [ORCHESTRATOR]: { description: 'doctor model check', prompt: 'Reply exactly as asked.', tools: ['StructuredOutput'], model: sessionModel() } },
+  }));
+}
+
+function probeFrame(run: ProbeRun, type: string): Frame | undefined {
+  return (run.frames as Frame[]).find((f) => f?.type === type && (type !== 'system' || f.subtype === 'init'));
+}
+
+function probeFailure(run: ProbeRun): string | null {
+  if (!run.error && probeFrame(run, 'result')) return null;
+  return `${run.error ?? 'no result frame'}${run.stderr ? ` — ${run.stderr.trim().slice(-300)}` : ''}`;
+}
+
+/** One PASS/FAIL line per thing the orchestrator probe has to prove. */
+function reportOrchestratorProbe(run: ProbeRun): void {
+  const failure = probeFailure(run);
+  if (failure) fail('probe session did not finish', failure);
+  if (!probeFrame(run, 'system')) {
+    if (!failure) fail('orchestrator not verified', 'the probe session emitted no system/init frame');
+    return;
+  }
+  const v = orchestratorProbeVerdict(run.frames);
+  const result = probeFrame(run, 'result');
+  pass('session CLI', `claude ${v.cliVersion ?? '?'}${result ? `, result ${String(result.subtype)} in ${String(result.num_turns)} turn(s)` : ''}`);
+
+  const extra = v.mainTools.filter((t) => !DISPATCH_TOOLS.has(t) && t !== 'StructuredOutput');
+  if (v.onlyDispatch) pass('main thread holds only the dispatch tool', v.mainTools.join(', '));
+  else if (extra.length) fail('main thread holds tools beyond dispatch', `${extra.join(', ')} — the orchestrator could act itself instead of handing off; the agent's tools list is not being honoured`);
+  else fail('main thread has no dispatch tool', `${v.mainTools.join(', ') || 'no tools'} — the orchestrator cannot hand anything off`);
+
+  const stray = v.mcpServers.filter((s) => s !== 'gitlab');
+  if (stray.length) fail('MCP servers other than gitlab in the session', `${stray.join(', ')} — strictMcpConfig is not being honoured`);
+  else pass('gitlab is the only MCP server', v.mcpServers.join(', ') || 'none (no GitLab token)');
+
+  if (!v.dispatched) {
+    fail('no dispatch came back', 'the orchestrator never handed off to the probe agent, or the hand-off was refused');
+  } else {
+    pass('the probe agent was dispatched');
+    if (v.blocking) pass('the dispatch blocked', 'its tool result is the agent\'s report');
+    else fail('the dispatch ran in the background', 'the dispatch guard\'s rewrite to run_in_background: false did not apply — a run would settle before its agents finish');
+    if (v.ownTool) pass('the agent ran its own tool', 'Bash: echo probe-ok');
+    else fail('the agent\'s own tool did not run', 'an agent dispatched from the restricted main thread did not keep its own tools');
+    if (v.skillPreloaded) pass('brainstorming was preloaded into the agent');
+    else fail('brainstorming was not preloaded into the agent', `check that ${join(ROOT, '.claude', 'skills', 'brainstorming')} links into the plugin directory`);
+  }
+  if (v.refusedOutsideRoster) pass('a dispatch outside the roster was refused');
+  else fail('a dispatch outside the roster was not refused', 'the Agent(<roster>) allowlist or the dispatch guard let an unlisted agent through, or the probe never tried');
+  if (v.structured) pass('structured result returned');
+  else fail('no structured result', 'the orchestrator settled without its schema output — StructuredOutput must be among its tools');
+}
+
+/** The configured orchestrator model answers one turn. */
+function reportModelProbe(run: ProbeRun): void {
+  const model = sessionModel();
+  const failure = probeFailure(run);
+  const init = probeFrame(run, 'system');
+  const result = probeFrame(run, 'result');
+  if (!failure && init?.model === model && result?.subtype === 'success') {
+    pass(`orchestrator model ${model} accepted`);
+    return;
+  }
+  const seen = failure ?? `session model ${String(init?.model ?? '?')}, result ${String(result?.subtype ?? '?')}`;
+  fail(`orchestrator model ${model} not accepted`, `${seen} — set ONESHOT_MODEL to a model this account can use`);
 }
 
 /** The existing directory a path would be created under, when it is writable; null otherwise. */
@@ -381,48 +527,22 @@ async function main(): Promise<void> {
   else fail('native binary missing', `${sdk.platformPackage} — npm install with the VPN OFF`);
   report(await probeGitlabMcp());
 
-  // ---------------------------------------------------------- superpowers
-  section(`Superpowers ${D}(the probe is a real 1-turn session on your subscription; --no-probe skips it)${X}`);
+  // --------------------------------------------------------- orchestrator
+  section(`Orchestrator ${D}(the probe is a real short session on your subscription — Haiku, plus one turn on the orchestrator's model; --no-probe skips it)${X}`);
+  // The plugin is never loaded into a session; these two skills are linked
+  // from its directory into .claude/skills and preloaded by the agents that use them.
   const sp = superpowersPath();
-  const spUsable = !!sp && existsSync(join(sp, 'skills', 'brainstorming', 'SKILL.md'));
+  const missingSkills = ['brainstorming', 'writing-plans'].filter((s) => !sp || !existsSync(join(sp, 'skills', s, 'SKILL.md')));
   if (!sp) fail('superpowers not installed', '`claude plugin install superpowers`, or set ONESHOT_SUPERPOWERS_PATH');
-  else if (!spUsable) fail('superpowers dir has no skills/brainstorming/SKILL.md', `${sp} — set ONESHOT_SUPERPOWERS_PATH or fix the plugin dir`);
+  else if (missingSkills.length) fail('superpowers dir lacks skills', `${missingSkills.map((s) => `skills/${s}/SKILL.md`).join(', ')} under ${sp} — set ONESHOT_SUPERPOWERS_PATH or fix the plugin dir`);
   else pass('plugin dir', `${sp}${envOr('ONESHOT_SUPERPOWERS_PATH') ? ' (from ONESHOT_SUPERPOWERS_PATH)' : ''}`);
-  const inject = envOr('ONESHOT_SUPERPOWERS_INJECT') === '1';
-  if (inject && sp && !existsSync(join(sp, 'skills', 'using-superpowers', 'SKILL.md'))) {
-    fail('ONESHOT_SUPERPOWERS_INJECT=1 but there is no intro to inject', `${sp}/skills/using-superpowers/SKILL.md is missing`);
-  }
 
   if (noProbe) {
-    console.log(`  ${D}SKIP  probe session (--no-probe)${X}`);
-  } else if (spUsable) {
-    const probe = await runProbe();
-    const v = probeVerdict(probe.frames);
-    const init = (probe.frames as Array<Record<string, unknown>>).find((f) => f?.type === 'system' && f.subtype === 'init');
-    const result = (probe.frames as Array<Record<string, unknown>>).find((f) => f?.type === 'result');
-    if (probe.error || !result) {
-      fail('probe session did not finish', `${probe.error ?? 'no result frame'}${probe.stderr ? ` — ${probe.stderr.trim().slice(-300)}` : ''}`);
-    }
-    if (init) {
-      const errs = ((init.plugin_errors as Array<{ plugin?: string; type?: string; message?: string }> | undefined) ?? [])
-        .map((e) => `${e.plugin ?? '?'}: ${e.type ?? '?'} ${e.message ?? ''}`.trim());
-      if (v.pluginLoaded) pass('plugin loaded', 'the init frame lists superpowers');
-      else fail('plugin did not load', `set ONESHOT_SUPERPOWERS_PATH or fix the plugin dir${errs.length ? ` — ${errs.join('; ')}` : ''}`);
-      if (v.skillsNamespaced) pass('skills namespaced', 'superpowers:* skills are in the session');
-      else warn('no superpowers:* skill in the session', 'the prompt names superpowers:brainstorming and superpowers:writing-plans');
-      if (v.hookFired && inject) {
-        warn('SessionStart hook fired AND ONESHOT_SUPERPOWERS_INJECT=1', 'the intro reaches the session twice — remove ONESHOT_SUPERPOWERS_INJECT from .env');
-      } else if (v.hookFired) {
-        pass('SessionStart hook fired', `"${INTRO_MARK}" was injected`);
-      } else if (inject) {
-        pass('SessionStart hook did not fire; fallback on', 'ONESHOT_SUPERPOWERS_INJECT=1 appends the intro to the system prompt');
-      } else {
-        warn('SessionStart hook did not fire', 'add ONESHOT_SUPERPOWERS_INJECT=1 to .env — the intro will be appended to the system prompt instead');
-      }
-      pass('session CLI', `claude ${v.cliVersion ?? '?'}${result ? `, result ${String(result.subtype)} in ${String(result.num_turns)} turn(s)` : ''}`);
-    } else if (!probe.error && result) {
-      fail('plugin not verified', 'the probe session emitted no system/init frame');
-    }
+    console.log(`  ${D}SKIP  probe sessions (--no-probe)${X}`);
+  } else if (sp && !missingSkills.length) {
+    ensureClaudeDir(ROOT);
+    reportOrchestratorProbe(await orchestratorProbe());
+    reportModelProbe(await modelProbe());
   }
 
   // -------------------------------------------------------------- verdict
