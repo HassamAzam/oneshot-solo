@@ -130,7 +130,7 @@ export interface RunJournal {
   stoppedAt?: number;
   /** A comeback: the run id of the earlier run of this ticket that this run carries on from. */
   continues?: string;
-  /** A comeback: where that earlier run's directory was archived. */
+  /** A comeback: how the earlier run ended — its blocked reason, or `finished`. */
   earlier?: string;
   phases: PhaseRecord[];
 }

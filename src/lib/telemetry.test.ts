@@ -228,3 +228,70 @@ test('runSessions: a model the SDK names differently costs null, never NaN; a jo
   assert.equal(old.handoffs, 0); assert.equal(old.orchestratorShare, null);
   assert.deepEqual(old.total, { input: 1008, output: 600, cacheRead: 5100, cacheWrite: 5900 });
 });
+
+test('attemptTelemetry: malformed frames and content blocks never throw', () => {
+  const tee = join(mkdtempSync(join(tmpdir(), 'solo-att-')), 'ticket-lap0.jsonl');
+  writeFileSync(tee, [
+    'null', '[]', '"str"', '{not json',
+    line({ type: 'assistant', message: { content: [null, 'x', { type: 'tool_use' }] } }),
+    line({ type: 'user', message: { content: [null] } }),
+  ].join('\n') + '\n');
+  assert.deepEqual(attemptTelemetry(tee), { orchestrator: { turns: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, exact: false, model: '' }, handoffs: [] });
+});
+
+test('attemptTelemetry: a main transcript that lacks a message is filled from the tee and is not exact', () => {
+  const a = attempt();
+  writeFileSync(a.main, [
+    entry('m1', 'claude-fable-5-1', usage(2, 8, 0, 3000), null),
+    entry('m1', 'claude-fable-5-1', usage(2, 120, 0, 3000), 'tool_use'),
+  ].join('\n') + '\n');
+  assert.deepEqual(attemptTelemetry(a.tee).orchestrator,
+    { turns: 2, tokens: { input: 4, output: 130, cacheRead: 3100, cacheWrite: 3400 }, exact: false, model: 'claude-fable-5-1' });
+});
+
+test('attemptTelemetry: an agent transcript that lacks a message the tee saw is not exact', () => {
+  const a = attempt();
+  writeFileSync(a.agent, entry('x2', 'claude-sonnet-5-5', usage(2, 100, 2000, 500), 'end_turn') + '\n');
+  const h = attemptTelemetry(a.tee).handoffs[0]!;
+  assert.equal(h.exact, false); assert.equal(h.turns, 2);
+  assert.deepEqual(h.tokens, { input: 4, output: 108, cacheRead: 2000, cacheWrite: 2500 });
+});
+
+test('attemptTelemetry: a usage field that is not a number counts as 0', () => {
+  const tee = join(mkdtempSync(join(tmpdir(), 'solo-att-')), 'ticket-lap0.jsonl');
+  writeFileSync(tee, line({ ts: 1, type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: 'claude-fable-5-1', usage: { input_tokens: 3, output_tokens: 'abc' }, content: [] } }) + '\n');
+  const o = attemptTelemetry(tee).orchestrator;
+  assert.equal(o.tokens.output, 0); assert.equal(o.tokens.input, 3);
+  assert.ok(Object.values(o.tokens).every(Number.isFinite));
+});
+
+test('attemptTelemetry: two dispatches in one message are two handoffs', () => {
+  const tee = join(mkdtempSync(join(tmpdir(), 'solo-att-')), 'ticket-lap0.jsonl');
+  const dispatch = (id: string, agent: string) => ({ type: 'tool_use', id, name: 'Agent', input: { subagent_type: agent, description: `review ${id}`, prompt: 'p' } });
+  writeFileSync(tee, [
+    line({ ts: 1000, type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: 'claude-fable-5-1', usage: usage(1, 1, 0, 0),
+      content: [dispatch('tu1', 'backend-reviewer-agent'), dispatch('tu2', 'spec-conformance-agent')] } }),
+    line({ ts: 1010, type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'tu1', task_type: 'local_agent', subagent_type: 'backend-reviewer-agent' }),
+    line({ ts: 1020, type: 'system', subtype: 'task_started', task_id: 'a2', tool_use_id: 'tu2', task_type: 'local_agent', subagent_type: 'spec-conformance-agent' }),
+    line({ ts: 3000, type: 'system', subtype: 'task_notification', task_id: 'a2', tool_use_id: 'tu2', status: 'failed', usage: { total_tokens: 10, tool_uses: 1, duration_ms: 1900 } }),
+    line({ ts: 3010, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu2', content: [{ type: 'text', text: 'no' }] }] } }),
+    line({ ts: 4000, type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'tu1', status: 'completed', usage: { total_tokens: 20, tool_uses: 2, duration_ms: 2900 } }),
+    line({ ts: 4010, type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'ok' }] }] } }),
+  ].join('\n') + '\n');
+  const hs = attemptTelemetry(tee).handoffs;
+  assert.deepEqual(hs.map((h) => [h.n, h.agent, h.agentId, h.status, h.durationMs]),
+    [[1, 'backend-reviewer-agent', 'a1', 'completed', 2900], [2, 'spec-conformance-agent', 'a2', 'failed', 1900]]);
+});
+
+test('runSessions: a missing costUsd is the sum of the per-model costs', () => {
+  const s = runSessions([rec(0, { modelUsage: MODEL_USAGE, orchestrator: ORCH, handoffs: [HANDOFF] })] as never);
+  assert.ok(Math.abs(s.costUsd! - 0.601) < 1e-9);
+});
+
+test('runSessions: two separate chains are summed, each with its own remainder', () => {
+  const second = { 'claude-fable-5-1': { inputTokens: 10, outputTokens: 20, cacheReadInputTokens: 30, cacheCreationInputTokens: 40, costUSD: 0.2 } };
+  const s = runSessions([rec(0, { modelUsage: MODEL_USAGE, costUsd: 0.601 }), rec(1, { modelUsage: second, costUsd: 0.2 })] as never);
+  assert.deepEqual(s.total, { input: 1018, output: 620, cacheRead: 5130, cacheWrite: 5940 });
+  assert.ok(Math.abs(s.costUsd! - 0.801) < 1e-9);
+  assert.deepEqual(s.rows.filter((r) => r.kind === 'other').map((r) => r.lap), [0, 1]);
+});

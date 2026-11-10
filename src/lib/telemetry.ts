@@ -26,14 +26,17 @@ export interface SessionStats {
 
 type Usage = { input: number; output: number; cr: number; cw: number };
 
+/** A token count as recorded; anything that is not a finite number counts as 0, so no sum turns NaN. */
+const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
 /** Streaming repeats one API message per content block with the same usage: count each id once, max per field. */
-export function mergeUsage(map: Map<string, Usage>, id: string, u: Record<string, number | undefined>): void {
+export function mergeUsage(map: Map<string, Usage>, id: string, u: Record<string, unknown>): void {
   const cur = map.get(id) ?? { input: 0, output: 0, cr: 0, cw: 0 };
   map.set(id, {
-    input: Math.max(cur.input, u.input_tokens ?? 0),
-    output: Math.max(cur.output, u.output_tokens ?? 0),
-    cr: Math.max(cur.cr, u.cache_read_input_tokens ?? 0),
-    cw: Math.max(cur.cw, u.cache_creation_input_tokens ?? 0),
+    input: Math.max(cur.input, count(u.input_tokens)),
+    output: Math.max(cur.output, count(u.output_tokens)),
+    cr: Math.max(cur.cr, count(u.cache_read_input_tokens)),
+    cw: Math.max(cur.cw, count(u.cache_creation_input_tokens)),
   });
 }
 
@@ -141,13 +144,12 @@ const subtractFloored = (a: TokenCount, b: TokenCount): TokenCount => ({
   input: Math.max(0, a.input - b.input), output: Math.max(0, a.output - b.output),
   cacheRead: Math.max(0, a.cacheRead - b.cacheRead), cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite),
 });
-const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const fromApiUsage = (u: Record<string, unknown>): TokenCount => ({
   input: count(u.input_tokens), output: count(u.output_tokens),
   cacheRead: count(u.cache_read_input_tokens), cacheWrite: count(u.cache_creation_input_tokens),
 });
-const fromUsageMap = (map: Map<string, Usage>): TokenCount => [...map.values()]
-  .reduce((t, u) => addTokens(t, { input: u.input, output: u.output, cacheRead: u.cr, cacheWrite: u.cw }), zeroTokens());
+const fromUsage = (u: Usage): TokenCount => ({ input: u.input, output: u.output, cacheRead: u.cr, cacheWrite: u.cw });
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /** A JSONL file's parsed objects; a line that does not parse (a tee killed mid-write) is skipped. */
 function readJsonl(file: string): Array<Record<string, unknown>> | null {
@@ -158,7 +160,7 @@ function readJsonl(file: string): Array<Record<string, unknown>> | null {
     if (!l.trim()) continue;
     try {
       const d = JSON.parse(l) as unknown;
-      if (d && typeof d === 'object') out.push(d as Record<string, unknown>);
+      if (isRecord(d)) out.push(d);
     } catch { /* a partial line carries nothing countable */ }
   }
   return out;
@@ -174,19 +176,44 @@ function readJsonl(file: string): Array<Record<string, unknown>> | null {
  * attempts' messages. Null when the file cannot be read.
  */
 export function transcriptUsage(file: string, onlyIds?: ReadonlySet<string>): { turns: number; tokens: TokenCount; model: string } | null {
+  const read = transcriptMessages(file, onlyIds);
+  if (!read) return null;
+  return { turns: read.byId.size, tokens: [...read.byId.values()].reduce(addTokens, zeroTokens()), model: read.model };
+}
+
+/** transcriptUsage per message id, so the caller can tell which messages the file lacks. */
+function transcriptMessages(file: string, onlyIds?: ReadonlySet<string>): { byId: Map<string, TokenCount>; model: string } | null {
   const entries = readJsonl(file);
   if (!entries) return null;
-  const last = new Map<string, TokenCount>();
+  const byId = new Map<string, TokenCount>();
   let model = '';
   for (const e of entries) {
-    if (e.type !== 'assistant') continue;
-    const msg = e.message as { id?: unknown; model?: unknown; usage?: Record<string, unknown> } | undefined;
-    if (!msg || typeof msg.id !== 'string' || !msg.usage) continue;
+    if (e.type !== 'assistant' || !isRecord(e.message)) continue;
+    const msg = e.message;
+    if (typeof msg.id !== 'string' || !isRecord(msg.usage)) continue;
     if (onlyIds && !onlyIds.has(msg.id)) continue;
-    last.set(msg.id, fromApiUsage(msg.usage));
+    byId.set(msg.id, fromApiUsage(msg.usage));
     if (typeof msg.model === 'string') model = msg.model;
   }
-  return { turns: last.size, tokens: [...last.values()].reduce(addTokens, zeroTokens()), model };
+  return { byId, model };
+}
+
+/**
+ * One session's spend: its transcript's messages, plus — for any message the
+ * tee saw that the file lacks (truncated, not yet flushed, the wrong file) —
+ * the tee's own snapshot of it. Exact only when the file was read and lacked
+ * nothing; the tee's snapshots are complete on input but short on output.
+ */
+function sessionSpend(file: { byId: Map<string, TokenCount>; model: string } | null, tee: Map<string, Usage>, teeModel: string):
+  { turns: number; tokens: TokenCount; model: string; exact: boolean } {
+  const byId = new Map(file?.byId ?? []);
+  let exact = file !== null;
+  for (const [id, u] of tee) {
+    if (byId.has(id)) continue;
+    byId.set(id, fromUsage(u));
+    exact = false;
+  }
+  return { turns: byId.size, tokens: [...byId.values()].reduce(addTokens, zeroTokens()), model: file?.model || teeModel, exact };
 }
 
 const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
@@ -232,20 +259,20 @@ function scanTee(frames: Array<Record<string, unknown>>) {
       continue;
     }
     const parent = (d.parent_tool_use_id as string | null | undefined) ?? null;
-    const msg = d.message as { id?: unknown; model?: unknown; usage?: Record<string, number>; content?: unknown } | undefined;
-    const blocks = Array.isArray(msg?.content) ? (msg.content as Array<Record<string, unknown>>) : [];
+    const msg = isRecord(d.message) ? d.message : undefined;
+    const blocks = Array.isArray(msg?.content) ? msg.content.filter(isRecord) : [];
     if (d.type === 'assistant' && msg) {
       if (parent === null) {
-        if (typeof msg.id === 'string' && msg.usage) mergeUsage(mainUsage, msg.id, msg.usage);
+        if (typeof msg.id === 'string' && isRecord(msg.usage)) mergeUsage(mainUsage, msg.id, msg.usage);
         if (typeof msg.model === 'string') mainModel = msg.model;
         for (const b of blocks) {
           if (b.type !== 'tool_use' || !DISPATCH_TOOLS.has(String(b.name)) || typeof b.id !== 'string') continue;
           if (dispatches.some((x) => x.toolUseId === b.id)) continue;
-          dispatches.push({ toolUseId: b.id, ts: ts ?? lastTs, input: (b.input ?? {}) as Record<string, unknown> });
+          dispatches.push({ toolUseId: b.id, ts: ts ?? lastTs, input: isRecord(b.input) ? b.input : {} });
         }
       } else if (typeof d.agent_id === 'string') {
         const a = agents.get(d.agent_id) ?? { usage: new Map<string, Usage>(), toolUseIds: new Set<string>(), model: '' };
-        if (typeof msg.id === 'string' && msg.usage) mergeUsage(a.usage, msg.id, msg.usage);
+        if (typeof msg.id === 'string' && isRecord(msg.usage)) mergeUsage(a.usage, msg.id, msg.usage);
         if (typeof msg.model === 'string') a.model = msg.model;
         for (const b of blocks) if (b.type === 'tool_use' && typeof b.id === 'string') a.toolUseIds.add(b.id);
         agents.set(d.agent_id, a);
@@ -257,7 +284,7 @@ function scanTee(frames: Array<Record<string, unknown>>) {
         if (b.type !== 'tool_result' || typeof b.tool_use_id !== 'string' || results.has(b.tool_use_id)) continue;
         results.set(b.tool_use_id, {
           ts: ts ?? lastTs, isError: b.is_error === true, text: resultText(b.content),
-          toolUseResult: (d.tool_use_result ?? {}) as Record<string, unknown>,
+          toolUseResult: isRecord(d.tool_use_result) ? d.tool_use_result : {},
         });
       }
     }
@@ -277,7 +304,7 @@ function handoffStatus(note: Record<string, unknown> | undefined, result: Dispat
 function handoffRecord(scan: TeeScan, dispatch: Dispatch, n: number): HandoffRecord {
   const start = scan.started.get(dispatch.toolUseId);
   const note = scan.notified.get(dispatch.toolUseId);
-  const noteUsage = (note?.usage ?? {}) as Record<string, unknown>;
+  const noteUsage = isRecord(note?.usage) ? note.usage : {};
   const result = scan.results.get(dispatch.toolUseId);
   const agentId = typeof start?.task_id === 'string' ? start.task_id : '';
   const status = handoffStatus(note, result);
@@ -288,10 +315,8 @@ function handoffRecord(scan: TeeScan, dispatch: Dispatch, n: number): HandoffRec
   let spend = { turns: 0, tokens: zeroTokens(), model: '', exact: true };
   if (agentId) {
     const path = scan.agentTranscripts.get(agentId);
-    const fromFile = status !== 'running' && path ? transcriptUsage(path) : null;
-    spend = fromFile
-      ? { ...fromFile, exact: true }
-      : { turns: frames?.usage.size ?? 0, tokens: frames ? fromUsageMap(frames.usage) : zeroTokens(), model: frames?.model ?? '', exact: false };
+    const fromFile = status !== 'running' && path ? transcriptMessages(path) : null;
+    spend = sessionSpend(fromFile, frames?.usage ?? new Map(), frames?.model ?? '');
   }
 
   return {
@@ -313,21 +338,22 @@ function handoffRecord(scan: TeeScan, dispatch: Dispatch, n: number): HandoffRec
 /**
  * The orchestrator's and every handoff's own spend in one attempt, read from
  * the attempt's tee and the session transcripts it names. Never throws: an
- * unreadable tee is an attempt that spent nothing, and an unreadable session
- * transcript falls back to the tee's frames with `exact: false`. A handoff cut
+ * unreadable tee is an attempt that spent nothing, and a session transcript
+ * that is unreadable or lacks a message the tee saw is filled from the tee's
+ * frames with `exact: false`. A handoff cut
  * off mid-way is still a row — `running`, timed to the last frame seen.
  */
 export function attemptTelemetry(teePath: string): { orchestrator: OrchestratorUsage; handoffs: HandoffRecord[] } {
-  const scan = scanTee(readJsonl(teePath) ?? []);
-  const mainIds = new Set(scan.mainUsage.keys());
-  const fromFile = scan.sessionTranscript ? transcriptUsage(scan.sessionTranscript, mainIds) : null;
-  const orchestrator: OrchestratorUsage = {
-    turns: mainIds.size,
-    tokens: fromFile ? fromFile.tokens : fromUsageMap(scan.mainUsage),
-    exact: fromFile !== null,
-    model: fromFile?.model || scan.mainModel,
-  };
-  return { orchestrator, handoffs: scan.dispatches.map((d, i) => handoffRecord(scan, d, i + 1)) };
+  try {
+    const scan = scanTee(readJsonl(teePath) ?? []);
+    const mainIds = new Set(scan.mainUsage.keys());
+    const fromFile = scan.sessionTranscript ? transcriptMessages(scan.sessionTranscript, mainIds) : null;
+    const { turns, tokens, exact, model } = sessionSpend(fromFile, scan.mainUsage, scan.mainModel);
+    return { orchestrator: { turns, tokens, exact, model }, handoffs: scan.dispatches.map((d, i) => handoffRecord(scan, d, i + 1)) };
+  } catch {
+    // Runs as every attempt ends: a frame shaped in a way nothing here expects must not take the conductor down with it.
+    return { orchestrator: { turns: 0, tokens: zeroTokens(), exact: false, model: '' }, handoffs: [] };
+  }
 }
 
 /** One line of a run's Sessions table: the orchestrator of an attempt, one handoff, or a chain's remainder. */
@@ -462,7 +488,7 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
       other.exact = true;
       splitCost(entries, chainRows, other);
       total = addTokens(total, chainTotal);
-      if (costUsd !== null) costUsd += count(last.costUsd);
+      if (costUsd !== null) costUsd += typeof last.costUsd === 'number' ? count(last.costUsd) : entries.reduce((n, [, u]) => n + count(u.costUSD), 0);
     } else {
       partial = true;
       costUsd = null;
