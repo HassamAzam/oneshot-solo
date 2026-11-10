@@ -723,14 +723,14 @@ function routingRules(c: PromptContext): string[] {
       : `**Reproduce** — does not apply: this ticket is not a Bug run. Start at rule 2.`,
     `**Design** — \`solo-design\`.`,
     `**Plan** — \`solo-plan\`. Its report lists every step as \`step <n> | <layer> | <title>\`.`,
-    `**Implement** — one handoff per step, **in order, one at a time**, to the implement agent for the step's layer. The brief names the step by number; the agent reads it in the plan file. After the report come the conductor's \`git:\` lines. \`git: no new commit\`, or a \`could not:\` line, is a failed handoff: dispatch the same step once more with that line added. A second failure → finish \`blocked\`, naming the step and pasting the line.`,
+    `**Implement** — one handoff per step, **in order, one at a time**, to the implement agent for the step's layer. The brief names the step by number; the agent reads it in the plan file. After the report come the conductor's \`git:\` lines. \`git: no new commit\`, no \`git:\` line at all, or a \`could not:\` line, is a failed handoff: dispatch the same step once more with that line added. A second failure → finish \`blocked\`, naming the step and pasting the line.`,
     `**Test cases** — \`solo-cases\`.`,
     `**Review** — in **one message**, dispatch every agent on the latest \`reviewers:\` line.
    - *Round one:* every \`[BLOCKER]\` and \`[SUGGESTION]\` finding goes to the implement agent for the finding's path (layer map), pasted verbatim, one fix handoff per layer. Then re-dispatch, in one message, the reviewers that raised them, each with its own findings and the fix's \`git:\` lines.
    - *Round two:* only the \`[BLOCKER]\` findings of that re-review, the same way. There is no round three.
    - \`[NITPICK]\`s, and \`[SUGGESTION]\`s raised after round one, are not acted on; they stay in the ledger for the MR.
    - A reviewer whose report is neither findings nor its one-line "clean" is dispatched once more. If that fails too, carry on; the review is left open.
-   - Left open after round two: the \`[BLOCKER]\`s still standing, and any review that did not complete. They go to \`solo-mr\` (rule 8).`,
+   - Left open after round two: each \`[BLOCKER]\` still standing, pasted verbatim, and for each review that did not complete a line naming its agent, \`<agent>: review did not complete\`. They go to \`solo-mr\` (rule 8).`,
     `**Verify** — \`solo-verify\`. Each \`fail: <case> | <layer> | <actual vs expected>\` line goes to that layer's implement agent, pasted verbatim, one fix handoff per layer; then \`solo-verify\` again with the failed case ids and the fix's \`git:\` lines. At most **two** fix rounds. \`pre-existing:\` lines are not acted on. Fails left after round two stay in \`${f.cases}\`.`,
     `**Merge request** — \`solo-mr\`. The brief pastes what rule 6 left open, one \`Left open: <item>\` line each, after the four brief lines. \`solo-mr\` reads the ledger for every \`assumed:\` line and every finding not acted on, writes the MR, and writes \`${f.result}\`.`,
     `**Finish** — \`outcome: finished\`.`,

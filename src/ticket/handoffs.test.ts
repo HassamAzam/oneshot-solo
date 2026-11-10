@@ -179,3 +179,32 @@ test('an entry with no agent name stays its own entry', () => {
   assert.equal(parsed[1]!.brief, 'B2');
   assert.equal(parsed[1]!.report, 'R2');
 });
+
+test('facts that cannot be computed read as no new commit for an implement agent, never as nothing', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const boom = (): never => { throw new Error('git exploded'); };
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, tee: () => {}, ledgerPath,
+    git: { head: () => 'aaa1111', commitsSince: boom, filesChangedSince: boom, changedAgainstBase: boom } });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  assert.equal(h.onReport('tu1', { status: 'completed', content: [{ type: 'text', text: 'commit: b2c3d4e step 1: add field' }] }), 'git: no new commit');
+  h.onDispatch('tu2', { subagent_type: 'solo-design', description: 'design', prompt: 'brief' });
+  assert.equal(h.onReport('tu2', { status: 'completed', content: [{ type: 'text', text: 'wrote: /art/412-design.md' }] }), '');
+  const entries = parseLedger(readFileSync(ledgerPath, 'utf8'));
+  assert.deepEqual(entries.map((e) => [e.agent, e.status, e.facts]), [['backend-agent', 'completed', 'git: no new commit'], ['solo-design', 'completed', '']]);
+});
+
+test('a head that cannot be read at dispatch still leaves the handoff on record, as no new commit', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, tee: () => {}, ledgerPath,
+    git: { ...fakeGit({ commitsSince: ['b2c3d4e step 1: add field'] }), head: () => { throw new Error('not a repository'); } } });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  assert.equal(h.onReport('tu1', { status: 'completed', content: [{ type: 'text', text: 'commit: b2c3d4e step 1: add field' }] }), 'git: no new commit');
+  assert.equal(parseLedger(readFileSync(ledgerPath, 'utf8')).length, 1);
+});
+
+test('the facts still reach the orchestrator when the ledger cannot be written', () => {
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, tee: () => {}, ledgerPath: '/nonexistent-dir/l.md',
+    git: fakeGit({ commitsSince: ['b2c3d4e step 1: add field'], filesChangedSince: 2 }) });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  assert.equal(h.onReport('tu1', { status: 'completed', content: [] }), 'git: b2c3d4e step 1: add field\ngit: 2 files changed');
+});

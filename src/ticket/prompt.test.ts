@@ -134,3 +134,9 @@ test('the cases file\'s shape is stated to the agent that writes it and the agen
   assert.ok(verify.includes('CASE <id> PASS|FAIL'));
   assert.ok(verify.includes('is not what goes in the file'), 'the script\'s console line is not a verdict');
 });
+
+test('the orchestrator reads a missing git line as no new commit, and names a review that did not complete', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('`git: no new commit`, no `git:` line at all, or a `could not:` line, is a failed handoff'));
+  assert.ok(p.includes('`<agent>: review did not complete`'), 'the open line for an incomplete review names its agent');
+});

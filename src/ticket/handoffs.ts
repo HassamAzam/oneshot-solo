@@ -34,7 +34,10 @@ const TIMES_LINE = /^(\S+) → (\S+) · (.*)$/;
 const SECTION_HEADER = /^### (Brief|Report|Facts)$/;
 const DEFAULT_ROUTING_LINES = 20;
 const ROUTING_LINE = /^(?:(?:wrote|assumed|could not|verdict|evidence|migrations|commit|lint|tests|cases|pass|fail|pre-existing|mr):|step \d+ \||\[(?:BLOCKER|SUGGESTION|NITPICK)\])/i;
-const CLEAN_VERDICT = /^Clean [—-]/;
+/** A reviewer's finding, by the severity tag that opens its line. */
+export const FINDING_LINE = /^\[(BLOCKER|SUGGESTION|NITPICK)\]/i;
+/** The one line a reviewer with nothing to report answers with. */
+export const CLEAN_VERDICT = /^Clean [—-]/;
 const NO_ROUTING_LINES = '(no routing lines in its report)';
 
 const oneLine = (text: string): string => text.replace(/\s*[\r\n]\s*/g, ' ');
@@ -164,6 +167,8 @@ export function gitFacts(worktree: string, base: string): GitFacts {
   };
 }
 
+const NO_NEW_COMMIT = 'git: no new commit';
+
 /**
  * The facts git adds to an agent's report: for an implement agent the commits
  * it made and how many files they touched, and whenever the branch differs from
@@ -173,7 +178,7 @@ export function afterFacts(agent: string, before: string | undefined, git: GitFa
   const lines: string[] = [];
   if (isImplementAgent(agent, cfg)) {
     const commits = before ? git.commitsSince(before) : [];
-    if (commits.length === 0) lines.push('git: no new commit');
+    if (commits.length === 0) lines.push(NO_NEW_COMMIT);
     else lines.push(...commits.map((commit) => `git: ${commit}`), `git: ${git.filesChangedSince(before!)} files changed`);
   }
   const changed = git.changedAgainstBase();
@@ -200,7 +205,7 @@ export interface HandoffHooks {
   noteTranscript(path: string | undefined): void;
 }
 
-interface Dispatched { agent: string; description: string; brief: string; startedAt: number; head: string | undefined }
+interface Dispatched { agent: string; implement: boolean; description: string; brief: string; startedAt: number; head: string | undefined }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
@@ -224,8 +229,13 @@ const nextNumber = (ledgerPath: string): number => {
  * The conductor's side of a handoff, with no model involved: remember the brief
  * and the git head at dispatch; at return work out what git says happened,
  * append the handoff to the ledger and hand the facts back to be read with the
- * report. A callback never throws — a failed write or git call is logged and the
- * callback answers empty, so a failure here makes a run poorer, never unsafe.
+ * report. A callback never throws — a failed write or git call is logged and
+ * the callback carries on with what it has.
+ *
+ * One answer is never left empty: when the facts for an implement agent cannot
+ * be computed they read `git: no new commit`. The orchestrator moves on from a
+ * step when it sees a commit, so "unknown" has to read as the step not being
+ * done, which it retries, rather than as nothing at all.
  */
 export function handoffHooks(deps: HandoffDeps): HandoffHooks {
   const now = deps.now ?? Date.now;
@@ -234,13 +244,36 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
   const tee = (frame: Record<string, unknown>): void => {
     try { deps.tee(frame); } catch (err) { log.warn('could not tee a transcript path', { error: String(err) }); }
   };
+  const headAt = (agent: string): string | undefined => {
+    try { return deps.git.head(); } catch (err) { log.warn('could not read the head at dispatch', { agent, error: String(err) }); return undefined; }
+  };
+  const factsAfter = (sent: Dispatched): string => {
+    try {
+      return afterFacts(sent.agent, sent.head, deps.git, deps.cfg);
+    } catch (err) {
+      log.warn('could not work out the facts after a handoff', { agent: sent.agent, error: String(err) });
+      return sent.implement ? NO_NEW_COMMIT : '';
+    }
+  };
+  /** Appends the handoff to the ledger and answers with its facts, whether or not the append worked. */
+  const record = (sent: Dispatched, status: string, report: string): string => {
+    const facts = factsAfter(sent);
+    try {
+      appendFileSync(deps.ledgerPath, renderEntry({ n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
+        startedAt: sent.startedAt, endedAt: now(), brief: sent.brief, report, facts }));
+    } catch (err) {
+      log.warn('could not record a handoff', { agent: sent.agent, error: String(err) });
+    }
+    return facts;
+  };
   return {
     onDispatch(toolUseId, input) {
       try {
         const agent = text(input.subagent_type);
+        const implement = isImplementAgent(agent, deps.cfg);
         dispatched.set(toolUseId, {
-          agent, description: text(input.description), brief: text(input.prompt), startedAt: now(),
-          head: isImplementAgent(agent, deps.cfg) ? deps.git.head() : undefined,
+          agent, implement, description: text(input.description), brief: text(input.prompt), startedAt: now(),
+          head: implement ? headAt(agent) : undefined,
         });
       } catch (err) {
         log.warn('could not note a dispatch', { toolUseId, error: String(err) });
@@ -250,18 +283,9 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
       const sent = dispatched.get(toolUseId);
       if (!sent) return '';
       dispatched.delete(toolUseId);
-      try {
-        const endedAt = now();
-        const { report, status } = reportOf(response);
-        const facts = afterFacts(sent.agent, sent.head, deps.git, deps.cfg);
-        const entry: LedgerEntry = { n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
-          startedAt: sent.startedAt, endedAt, brief: sent.brief, report, facts };
-        appendFileSync(deps.ledgerPath, renderEntry(entry));
-        return facts;
-      } catch (err) {
-        log.warn('could not record a handoff', { toolUseId, error: String(err) });
-        return '';
-      }
+      let back = { report: '', status: 'unknown' };
+      try { back = reportOf(response); } catch (err) { log.warn('could not read a handoff\'s report', { toolUseId, error: String(err) }); }
+      return record(sent, back.status, back.report);
     },
     onAgentStart(agentType) {
       try { return deps.facts(agentType); } catch (err) { log.warn('could not read agent facts', { agentType, error: String(err) }); return ''; }
