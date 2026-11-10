@@ -41,7 +41,7 @@
  * precisely the thing nobody can reason about after an incident.
  */
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { ROOT, SKILLS_ROOT, superpowersPath } from './config.js';
@@ -87,6 +87,23 @@ const EXCLUDED_SKILLS = new Map<string, string>([
  * and nobody is watching a Solo session to give it.
  */
 const EXCLUDED_AGENTS = new Set(['planner-agent', 'orchestrator-agent']);
+
+/**
+ * Why a session composed from `from` would not have the file-defined agent
+ * `name`, or null when it would. The dispatch tool knows a file-defined agent
+ * by the `name` in its frontmatter, so a file that names itself something else
+ * leaves the name the roster uses unknown to the session.
+ */
+export function agentFileFault(name: string, from: string = join(SKILLS_ROOT, 'agents')): string | null {
+  if (EXCLUDED_AGENTS.has(name)) return 'kept out of the session by this repo: it stops for a person\'s approval';
+  const file = join(from, `${name}.md`);
+  if (!existsSync(file)) return `no agent file at ${file}`;
+  let text = '';
+  try { text = readFileSync(file, 'utf8'); } catch (err) { return `${file} cannot be read: ${(err as Error).message}`; }
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
+  const declared = /^name:\s*(.+?)\s*$/m.exec(frontmatter)?.[1]?.replace(/^(['"])(.*)\1$/, '$2');
+  return declared && declared !== name ? `${file} names itself '${declared}'` : null;
+}
 
 /** The only skills taken from the superpowers plugin — the ones agents preload by name. */
 const PLUGIN_SKILLS = ['brainstorming', 'writing-plans'] as const;

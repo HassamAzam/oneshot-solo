@@ -78,6 +78,50 @@ export interface ProjectConfig {
   seed: { links: string[]; copies: string[] };
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isName = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+const isPatternList = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(isName);
+
+function agentsFault(what: string): never {
+  throw new Error(`config/project.json agents.${what}`);
+}
+
+/**
+ * The `agents` block as the roster, the prompts and the dispatch guard rely on
+ * it, or an error naming what is wrong with it. Nothing downstream checks the
+ * shape again: a layer with no agent would be dispatched as `undefined`, and a
+ * reviewer with no paths would never be named for a review, both mid-run and
+ * without a word.
+ */
+export function agentsConfig(raw: unknown): AgentsConfig {
+  const block = isRecord(raw) ? raw : {};
+  const { implement, layers, review } = block;
+  if (implement === undefined || implement === null || (isRecord(implement) && Object.keys(implement).length === 0)) agentsFault('implement is required');
+  if (layers === undefined || layers === null || (isRecord(layers) && Object.keys(layers).length === 0)) agentsFault('layers is required');
+  if (review === undefined || review === null || (Array.isArray(review) && review.length === 0)) agentsFault('review is required');
+  if (!isRecord(implement)) agentsFault('implement must be an object: layer → the agent that implements it');
+  if (!isRecord(layers)) agentsFault('layers must be an object: layer → its path patterns');
+  if (!Array.isArray(review)) agentsFault('review must be a list of { agent, paths } rows');
+
+  for (const [layer, patterns] of Object.entries(layers)) {
+    if (!isPatternList(patterns)) agentsFault(`layers.${layer} must be a non-empty list of path patterns (strings)`);
+    if (!(layer in implement)) agentsFault(`implement.${layer} is missing — every layer in agents.layers needs the agent that implements it`);
+  }
+  for (const [layer, agent] of Object.entries(implement)) {
+    if (!isName(agent)) agentsFault(`implement.${layer} must be a non-empty string, the name of the agent that implements the layer`);
+  }
+  review.forEach((row: unknown, at) => {
+    if (!isRecord(row)) agentsFault(`review[${at}] must be an object: { agent, paths }`);
+    if (!isName(row.agent)) agentsFault(`review[${at}].agent must be a non-empty string, the reviewer's name`);
+    if (!isPatternList(row.paths)) agentsFault(`review[${at}].paths must be a non-empty list of path patterns (strings)`);
+  });
+  return {
+    implement: implement as Record<string, string>,
+    layers: layers as Record<string, string[]>,
+    review: review as Array<{ agent: string; paths: string[] }>,
+  };
+}
+
 let projectCache: ProjectConfig | null = null;
 export function projectConfig(): ProjectConfig {
   if (projectCache) return projectCache;
@@ -86,11 +130,7 @@ export function projectConfig(): ProjectConfig {
   for (const k of ['entry', 'exit', 'inReview', 'blocked']) {
     if (!labels?.[k]) throw new Error(`config/project.json labels.${k} is required`);
   }
-  const agents = raw.agents as Partial<AgentsConfig> | undefined;
-  const missing = (v: unknown): boolean => !v || (Array.isArray(v) ? v.length === 0 : Object.keys(v as object).length === 0);
-  for (const k of ['implement', 'layers', 'review'] as const) {
-    if (missing(agents?.[k])) throw new Error(`config/project.json agents.${k} is required`);
-  }
+  const agents = agentsConfig(raw.agents);
   const branches = raw.branches as Record<string, unknown>;
   const merge = (raw.merge as { mode?: string } | undefined) ?? {};
   const seed = (raw.seed as { links?: string[]; copies?: string[] } | undefined) ?? {};
@@ -105,7 +145,7 @@ export function projectConfig(): ProjectConfig {
     merge: { mode: merge.mode === 'manual' ? 'manual' : 'auto' },
     bugReproduction: raw.bugReproduction !== false,
     hookPack: typeof raw.hookPack === 'string' && raw.hookPack ? raw.hookPack : undefined,
-    agents: { implement: agents!.implement!, layers: agents!.layers!, review: agents!.review! },
+    agents,
     seed: { links: seed.links ?? [], copies: seed.copies ?? [] },
   };
   return projectCache;

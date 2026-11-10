@@ -107,9 +107,9 @@ fresh, with a new branch and nothing carried.
 
 ## The first live run
 
-No ticket has run live on the orchestrator yet. Before the first one, set `merge.mode` to
-`"manual"` in `config/project.json`, and keep it there until you have read one dashboard
-page end to end. Pick a small ticket, then:
+No ticket has run live on the orchestrator yet, so `config/project.json` carries
+`merge.mode: "manual"`: a run stops at `In Review` and does not merge itself. Leave it there
+until one run has been read against the checklist below. Pick a small ticket, then:
 
 ```sh
 npm run doctor                     # 0 failed, the Orchestrator section all PASS
@@ -133,12 +133,13 @@ Check, on that page and the ticket:
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
       `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
       draft. A problem here is named in the ticket note.
-- [ ] **Merge gate verdict** — with `manual` the note reads "not merged: merge.mode is
-      manual". Read the rest of the gate yourself: at least one case passed, none failed,
-      no review finding left open, regressions listed in the MR. That is the verdict `auto`
-      would have acted on.
+- [ ] **Merge gate verdict** — under `manual` the gate is still evaluated in full, and the
+      note says what `auto` would have done: "not merged: merge.mode is manual — auto would
+      have merged", or "… — auto would refuse: <the reason>". A refusal names every problem
+      the conductor found; read each one against the run.
 
-Only then switch `merge.mode` back to `"auto"`.
+Set `merge.mode` back to `"auto"` once a first run has been read against this checklist and
+its note reads "auto would have merged". Until then every run stops at `In Review`.
 
 ## If the orchestrator probe fails
 

@@ -20,6 +20,12 @@ export function roster(cfg: AgentsConfig): string[] {
   return [...new Set<string>(all)];
 }
 
+/** The roster agents this tool does not define in code: the session needs an agent file for each. */
+export function fileDefinedAgents(cfg: AgentsConfig): string[] {
+  const own: readonly string[] = STAGE_AGENTS;
+  return roster(cfg).filter((agent) => !own.includes(agent));
+}
+
 /** The orchestrator's complete tool list: the dispatch tool allowlisted to the roster, and its output channel. */
 export function orchestratorTools(cfg: AgentsConfig): string[] {
   return [`Agent(${roster(cfg).join(', ')})`, 'StructuredOutput'];

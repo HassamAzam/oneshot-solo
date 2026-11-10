@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isImplementAgent, layerOf, matchesPattern, orchestratorTools, reviewersFor, roster } from './roster.js';
+import { fileDefinedAgents, isImplementAgent, layerOf, matchesPattern, orchestratorTools, reviewersFor, roster } from './roster.js';
 
 const cfg = {
   implement: { backend: 'backend-agent', frontend: 'frontend-agent' },
@@ -49,4 +49,8 @@ test('reviewersFor matches changed paths against the table, in config order', ()
   assert.deepEqual(reviewersFor(['apps/a.py'], cfg), ['backend-reviewer-agent', 'spec-conformance-agent']);
   assert.deepEqual(reviewersFor(['frontend/src/components/x/A.js'], cfg), ['frontend-reviewer-agent', 'accessibility-reviewer-agent', 'spec-conformance-agent']);
   assert.deepEqual(reviewersFor([], cfg), []);
+});
+
+test('the agents the project must supply a file for: the roster without the six this tool defines', () => {
+  assert.deepEqual(fileDefinedAgents(cfg), ['backend-agent', 'frontend-agent', 'backend-reviewer-agent', 'frontend-reviewer-agent', 'accessibility-reviewer-agent', 'spec-conformance-agent']);
 });

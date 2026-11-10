@@ -17,7 +17,7 @@ import { accessSync, constants, existsSync, readFileSync, rmSync, statSync } fro
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import {
-  BASE_ENV, ROOT, STATE, WORK_REPO, WT_ROOT, auditAuth, envOr, mergeMode, pathSources, projectConfig,
+  BASE_ENV, ROOT, SKILLS_ROOT, STATE, WORK_REPO, WT_ROOT, auditAuth, envOr, mergeMode, pathSources, projectConfig,
   repoIdentity, requiredLabels, runDir, seedCopies, seedFrom, seedLinks, sessionCaps, sessionModel, superpowersPath,
   type ProjectConfig,
 } from '../src/lib/config.js';
@@ -29,8 +29,8 @@ import { checkIdentity, claudeAccountEmail } from '../src/lib/identity.js';
 import { envDrift } from '../src/lib/envdrift.js';
 import { resolveToken, setupHint } from '../src/lib/token.js';
 import { packManifest } from '../src/ticket/hooks.js';
-import { ensureClaudeDir } from '../src/lib/claudedir.js';
-import { ORCHESTRATOR } from '../src/ticket/roster.js';
+import { agentFileFault, ensureClaudeDir } from '../src/lib/claudedir.js';
+import { ORCHESTRATOR, fileDefinedAgents } from '../src/ticket/roster.js';
 import { queryOptions, sessionEnv, type SessionInput } from '../src/ticket/session.js';
 import { parseOrchestratorResult } from '../src/ticket/types.js';
 import { atLeast, probeGitlabMcp, sdkInfo } from './verify-deps.js';
@@ -393,6 +393,18 @@ async function main(): Promise<void> {
       : `runs stop at the MR, labelled "${cfg.labels.inReview}"; the ticket note says what auto would have done`);
   } catch (err) {
     fail('config/project.json does not load', (err as Error).message);
+  }
+
+  // The orchestrator dispatches these by name, and the session knows a name
+  // only from an agent file composed into its .claude; a name with no file is
+  // a dispatch that fails mid-run.
+  if (cfg) {
+    const projectAgents = fileDefinedAgents(cfg.agents);
+    const faults = projectAgents.map((a) => [a, agentFileFault(a)] as const).filter(([, why]) => why !== null);
+    if (!faults.length) pass('every roster agent has its agent file', `${projectAgents.length} project agents under ${join(SKILLS_ROOT, 'agents')}`);
+    for (const [agent, why] of faults) {
+      fail(`roster agent '${agent}' has no agent file the session will load`, `${why} — config/project.json agents names it, so a dispatch to it would fail`);
+    }
   }
 
   const caps = sessionCaps();
