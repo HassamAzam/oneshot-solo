@@ -139,7 +139,7 @@ test('a report with no dispatch on record, and a ledger that cannot be written, 
 
 test('gitFacts reads a real repository and answers empty for a missing one', () => {
   const repo = mkdtempSync(join(tmpdir(), 'solo-git-'));
-  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).toString().trim();
+  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).toString().trim();
   git('init', '-q', '-b', 'dev'); writeFileSync(join(repo, 'a.txt'), '1'); git('add', '.'); git('commit', '-q', '-m', 'base');
   git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
   const g = gitFacts(repo, 'dev');
@@ -167,4 +167,15 @@ test('a header field cannot break an entry: spaces in the agent, a line break in
 test('routingLines keeps a reviewer\'s clean verdict', () => {
   assert.deepEqual(routingLines('## Backend Review\nClean — no backend findings.'), ['Clean — no backend findings.']);
   assert.deepEqual(routingLines('  Clean - nothing to flag'), ['Clean - nothing to flag']);
+  assert.deepEqual(routingLines('clean - just prose\nClean\t- x'), []);
+});
+
+test('an entry with no agent name stays its own entry', () => {
+  const nameless: LedgerEntry = { ...e2, agent: '', brief: 'B2', report: 'R2' };
+  const parsed = parseLedger(renderEntry(e1) + renderEntry(nameless));
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], e1);
+  assert.equal(parsed[1]!.agent, 'unknown');
+  assert.equal(parsed[1]!.brief, 'B2');
+  assert.equal(parsed[1]!.report, 'R2');
 });

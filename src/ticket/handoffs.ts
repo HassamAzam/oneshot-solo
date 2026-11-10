@@ -33,7 +33,8 @@ const ENTRY_HEADER = /^## (\d+) · (\S+) · (.*)$/;
 const TIMES_LINE = /^(\S+) → (\S+) · (.*)$/;
 const SECTION_HEADER = /^### (Brief|Report|Facts)$/;
 const DEFAULT_ROUTING_LINES = 20;
-const ROUTING_LINE = /^(?:(?:wrote|assumed|could not|verdict|evidence|migrations|commit|lint|tests|cases|pass|fail|pre-existing|mr):|clean\s[—-]|step \d+ \||\[(?:BLOCKER|SUGGESTION|NITPICK)\])/i;
+const ROUTING_LINE = /^(?:(?:wrote|assumed|could not|verdict|evidence|migrations|commit|lint|tests|cases|pass|fail|pre-existing|mr):|step \d+ \||\[(?:BLOCKER|SUGGESTION|NITPICK)\])/i;
+const CLEAN_VERDICT = /^Clean [—-]/;
 const NO_ROUTING_LINES = '(no routing lines in its report)';
 
 const oneLine = (text: string): string => text.replace(/\s*[\r\n]\s*/g, ' ');
@@ -52,7 +53,7 @@ const section = (title: string, body: string): string => `### ${title}\n${indent
  */
 export function renderEntry(e: LedgerEntry): string {
   const times = `${isoOrEpoch(e.startedAt)} → ${isoOrEpoch(e.endedAt)} · ${oneLine(e.status)}`;
-  return `## ${e.n} · ${e.agent.replace(/\s+/g, '-')} · ${oneLine(e.description)}\n${times}\n\n`
+  return `## ${e.n} · ${e.agent.trim().replace(/\s+/g, '-') || 'unknown'} · ${oneLine(e.description)}\n${times}\n\n`
     + section('Brief', e.brief) + section('Report', e.report) + (e.facts ? section('Facts', e.facts) : '');
 }
 
@@ -108,7 +109,7 @@ export function parseLedger(text: string): LedgerEntry[] {
  * left out so a digest stays short however much an agent wrote.
  */
 export function routingLines(report: string, max = DEFAULT_ROUTING_LINES): string[] {
-  return report.split('\n').map((line) => line.trim()).filter((line) => ROUTING_LINE.test(line)).slice(0, max);
+  return report.split('\n').map((line) => line.trim()).filter((line) => ROUTING_LINE.test(line) || CLEAN_VERDICT.test(line)).slice(0, max);
 }
 
 const ENDED_CLEANLY = 'finished';
