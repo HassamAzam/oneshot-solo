@@ -14,12 +14,18 @@ export interface ResultFile { mrIid?: number; mrUrl?: string; summary: string; a
 
 export const NO_RESULT_FILE = 'solo-mr wrote no result file — assumptions, regressions and open findings are unknown';
 
+export const UNKNOWN_OPEN_FINDINGS = "the result file's openFindings is missing or not a list of strings — whether review findings were left open is unknown";
+export const UNKNOWN_REGRESSIONS = "the result file's regressions is not a list of strings — the regressions it names are unknown";
+
+const NO_REASON = 'blocked with no reason given';
 const NO_VERDICT_NOTE = 'no verdict recorded';
 const VERDICTS = new Set(['pass', 'fail', 'blocked', 'skipped']);
 
 const readJson = (file: string): unknown => {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return undefined; }
 };
+
+const isStringList = (v: unknown): boolean => Array.isArray(v) && v.every((s) => typeof s === 'string');
 
 const strings = (v: unknown): string[] => Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : [];
 
@@ -56,21 +62,27 @@ export function readCases(file: string): TicketCase[] {
     });
 }
 
-/** A blocked run needs no result file; a finished run without a usable one reports it as a problem, which holds the merge. */
+/** A blocked run needs no result file; a finished run without a usable one, or with a list it cannot read, reports a problem, which holds the merge. */
 export function assembleResult(artifactsDir: string, iid: number, orch: OrchestratorResult): { result: TicketResult; problems: string[] } {
   const files = artifactFiles(artifactsDir, iid);
   const cases = readCases(files.cases);
   if (orch.outcome === 'blocked') {
-    const reason = orch.reason ?? '';
+    const reason = orch.reason?.trim() || NO_REASON;
     return { result: { summary: reason, blocked: reason, cases }, problems: [] };
   }
-  const file = parseResultFile(readJson(files.result));
+  const rawFile = readJson(files.result);
+  const file = parseResultFile(rawFile);
   if (!file) {
     return { result: { summary: 'The run finished, but solo-mr left no result file.', cases }, problems: [NO_RESULT_FILE] };
   }
+  const raw = rawFile as Record<string, unknown>;
+  const problems = [
+    ...(isStringList(raw.openFindings) ? [] : [UNKNOWN_OPEN_FINDINGS]),
+    ...(raw.regressions === undefined || isStringList(raw.regressions) ? [] : [UNKNOWN_REGRESSIONS]),
+  ];
   const { summary, mrIid, mrUrl, assumptions, regressions, openFindings } = file;
   return {
     result: { summary, ...(mrIid !== undefined ? { mrIid } : {}), ...(mrUrl !== undefined ? { mrUrl } : {}), cases, assumptions, regressions, openFindings },
-    problems: [],
+    problems,
   };
 }
