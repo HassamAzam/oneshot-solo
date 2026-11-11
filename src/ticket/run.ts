@@ -40,7 +40,7 @@ import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
 import { readLedger, runDigest, type DigestSource, type EarlierRun } from './handoffs.js';
-import { ticketBlock } from './prompt.js';
+import { ticketFileText } from './prompt.js';
 import { classify, type Outcome } from './outcome.js';
 import { finish } from './finish.js';
 
@@ -78,7 +78,7 @@ const REAL_PREP: AttemptPrep = {
   writeTicket: (ctx) => {
     const dir = artifactDir(ctx.iid);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(artifactFiles(dir, ctx.iid).ticket, `${ticketBlock(ctx.ticket)}\n`);
+    writeFileSync(artifactFiles(dir, ctx.iid).ticket, ticketFileText(ctx.ticket));
   },
   digest: (ctx) => runDigest(digestSource(ctx)),
   telemetry: (iid, lap) => attemptTelemetry(transcriptPath(iid, lap)),
