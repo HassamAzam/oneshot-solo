@@ -126,9 +126,9 @@ Before anything is designed or planned, the bug is run on the unfixed code. The
 - Follow the ticket's steps, measure what the bug is about, screenshot into
   \`${c.artifactsDir}\` as \`repro-<n>.png\`, and record the reproduction — verdict, tested
   commit, steps, observed vs expected, and the screenshot files — in
-  \`${c.artifactsDir}/${c.iid}-repro.md\`. Screenshot for
-  EITHER verdict: a 'not-reproduced' whose evidence names no screenshot file is treated as
-  'inconclusive'. Finish with the skill's checklist.
+  \`${c.artifactsDir}/${c.iid}-repro.md\`. Screenshot for EITHER verdict:
+  a 'not-reproduced' with no screenshot file to name as evidence is not one: report 'inconclusive' yourself.
+  Nothing after you turns one verdict into the other. Finish with the skill's checklist.
 
 Use 'not-reproduced' ONLY when the app ran on this unfixed code, you were logged in with
 access to the screen, you executed every reported step, and you observed the correct
@@ -760,7 +760,7 @@ function briefTable(c: PromptContext): string {
     ...(isBugRun(c) ? ['| `solo-reproduce` | ticket | reproduce the reported bug | repro |'] : []),
     `| \`solo-design\` | ${designReads} | write the design | design |`,
     '| `solo-plan` | ticket, design | write the plan | plan |',
-    '| implement agent | plan, design | "plan step <n>", or the finding or failing case pasted | its commits on the branch |',
+    '| implement agent | plan, design; for a failing case also cases, verify | "plan step <n>", or the finding or failing case pasted | its commits on the branch |',
     `| \`solo-cases\` | ${isBugRun(c) ? 'ticket, repro' : 'ticket'}, design, plan, ledger | write the test cases | cases |`,
     '| reviewer | ticket, design, plan | review this run\'s changes; on a re-review, its own findings and the fix\'s `git:` lines | nothing: its findings are its report |',
     '| `solo-verify` | ticket, design, cases | run every case; on a re-verify, the failed case ids and the fix\'s `git:` lines | cases, verify |',
@@ -805,6 +805,8 @@ ${rules}
 **A fix handoff (rules 6 and 7) is never retried and never blocks the run.** Whatever it reports — a commit, a dispute with its evidence, a \`could not:\` — goes to the re-review or the re-verify, and the round is spent. The reviewer's or the verifier's next verdict stands.
 
 For any other agent in rules 1–3, 5, 7 and 8, a report with a \`could not:\` line for its whole task is retried once with that line added; a second one → finish \`blocked\` with the line pasted.
+
+**A report that lacks the lines a rule reads** — a plan report with no \`step\` line, a verify report with no counts — is a failed handoff: dispatch it once more, naming the missing lines; a second one → finish \`blocked\`, naming them. A fix handoff and a review keep their own rules above.
 
 **A ticket that comes back** starts from a digest of its earlier run, given in your first message, instead of from rule 1. The digest lists every handoff so far and marks where the earlier run ended with a line \`— the earlier run … here —\`. With no handoff after the mark, the ticket has only just come back: the last handoff in the digest is dispatched again unless its report — or, for an implement step, its \`git:\` lines — shows it finished, then the rules carry on from there; when the earlier run stopped on a handoff's own line — a \`verdict: not-reproduced\`, a \`could not:\` — that handoff is dispatched again first, because the person who sent the ticket back has answered it; when the earlier run had finished, the run starts again at rule 6. With handoffs after the mark, this run is already under way: carry on from the last of them, dispatching it again unless it finished. A digest with no mark is an earlier attempt of this same run: carry on from its last handoff the same way. Fix rounds are counted afresh.
 

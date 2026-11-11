@@ -23,13 +23,23 @@ export const ORCHESTRATOR_SCHEMA: Record<string, unknown> = {
   },
 };
 
-/** A blocked outcome with no readable reason is rejected: the ticket note needs one to say what is missing. */
+/** The reason a blocked outcome carries when the orchestrator gave none. */
+export const BLOCKED_WITHOUT_REASON = 'blocked with no reason given';
+
+/**
+ * The orchestrator's outcome, or null when what it returned is neither.
+ *
+ * A blocked outcome is blocked whatever came with it: without a readable
+ * reason it carries a stock one. Read as nothing, it would leave the run with
+ * no outcome at all, and a run with no outcome and an open merge request is
+ * classified as done.
+ */
 export function parseOrchestratorResult(raw: unknown): OrchestratorResult | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
   const reason = typeof o.reason === 'string' && o.reason.trim() ? o.reason : undefined;
   if (o.outcome === 'finished') return reason ? { outcome: 'finished', reason } : { outcome: 'finished' };
-  if (o.outcome === 'blocked' && reason) return { outcome: 'blocked', reason };
+  if (o.outcome === 'blocked') return { outcome: 'blocked', reason: reason ?? BLOCKED_WITHOUT_REASON };
   return null;
 }
 

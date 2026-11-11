@@ -50,8 +50,9 @@ test('parseOrchestratorResult: finished, blocked with a reason, and nothing else
   assert.deepEqual(parseOrchestratorResult({ outcome: 'finished' }), { outcome: 'finished' });
   assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: 'step 2 failed twice: could not: no such model' }),
     { outcome: 'blocked', reason: 'step 2 failed twice: could not: no such model' });
-  assert.equal(parseOrchestratorResult({ outcome: 'blocked' }), null);
-  assert.equal(parseOrchestratorResult({ outcome: 'blocked', reason: '   ' }), null);
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked' }), { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: '   ' }), { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: 7 }), { outcome: 'blocked', reason: 'blocked with no reason given' });
   assert.equal(parseOrchestratorResult({ outcome: 'done' }), null);
   assert.equal(parseOrchestratorResult(null), null);
   assert.deepEqual((ORCHESTRATOR_SCHEMA as { required: string[] }).required, ['outcome']);

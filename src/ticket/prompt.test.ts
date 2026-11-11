@@ -198,3 +198,23 @@ test('an implement agent reports a lint or test failure it introduced as could n
   }
   assert.ok(!agentFacts(ctx, 'solo-design').includes('failure your change introduced'), 'the rule is for implement agents only');
 });
+
+test('a report that lacks the lines a rule reads is a failed handoff: once more, then blocked', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('**A report that lacks the lines a rule reads**'));
+  assert.ok(p.includes('a plan report with no `step` line'));
+  assert.ok(p.includes('is a failed handoff: dispatch it once more, naming the missing lines; a second one → finish `blocked`'));
+  assert.ok(p.length < 9000, `the orchestrator prompt is ${p.length} characters`);
+});
+
+test('the brief table sends a failing-case fix to the cases file and the verify notes as well', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('| implement agent | plan, design; for a failing case also cases, verify |'));
+  assert.ok(p.includes('cases = `/art/cases.json`') && p.includes('verify = `/art/412-verify.md`'));
+});
+
+test('solo-reproduce is told to report inconclusive itself when it has no evidence; nothing downstream does it', () => {
+  const repro = stageAgents({ ...ctx, labels: ['Loop', 'Bug'] })['solo-reproduce'].prompt;
+  assert.ok(!repro.includes('is treated as'), 'no claim that something downstream reclassifies the verdict');
+  assert.ok(repro.includes("a 'not-reproduced' with no screenshot file to name as evidence is not one: report 'inconclusive' yourself"));
+});

@@ -18,7 +18,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { artifactFiles, projectConfig, type AgentsConfig } from '../lib/config.js';
 import { CLEAN_VERDICT, FINDING_LINE, readLedger, type LedgerEntry } from './handoffs.js';
-import type { OrchestratorResult, TicketCase, TicketResult } from './types.js';
+import { BLOCKED_WITHOUT_REASON, type OrchestratorResult, type TicketCase, type TicketResult } from './types.js';
 
 export interface ResultFile { mrIid?: number; mrUrl?: string; summary: string; assumptions: string[]; regressions: string[]; openFindings: string[] }
 
@@ -35,7 +35,6 @@ export const unreadableVerdicts = (ids: string[]): string =>
 export const NO_HANDOFF_ON_RECORD = "the ledger records no handoff — the run's review and verification cannot be confirmed";
 export const NO_REVIEW_ON_RECORD = 'no review is on record in the ledger — the change was not reviewed';
 
-const NO_REASON = 'blocked with no reason given';
 const NO_VERDICT_NOTE = 'no verdict recorded';
 const UNTITLED = '(untitled)';
 const VERDICTS = new Set(['pass', 'fail', 'blocked', 'skipped']);
@@ -213,7 +212,7 @@ export function assembleResult(
   const read = readCaseFile(files.cases);
   const { cases } = read;
   if (orch.outcome === 'blocked') {
-    const reason = orch.reason?.trim() || NO_REASON;
+    const reason = orch.reason?.trim() || BLOCKED_WITHOUT_REASON;
     return { result: { summary: reason, blocked: reason, cases }, problems: [] };
   }
   const rawFile = readJson(files.result);

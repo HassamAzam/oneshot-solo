@@ -115,6 +115,7 @@ test('queryOptions: the main thread is the orchestrator, holding the dispatch to
   assert.equal(agents['solo-orchestrator']!.effort, 'low');
   assert.ok(agents['solo-orchestrator']!.prompt.includes('/state/runs/1/artifacts/1-ticket.md'));
   assert.equal(o.model, 'claude-fable-5-1');
+  assert.equal(o.cwd, '/wt');
   assert.equal(o.maxTurns, 80);
   assert.equal(o.systemPrompt, undefined);
   assert.deepEqual(o.plugins, []);
@@ -154,8 +155,13 @@ test('foldFrame: the result is the orchestrator\'s outcome; turns count the main
 
   const g = newFrameFold();
   foldFrame(g, { type: 'result', subtype: 'success', session_id: SID, num_turns: 1, structured_output: { outcome: 'blocked' }, result: '' } as never);
-  assert.equal(g.out.orchestrator, null);
-  assert.equal(g.out.error, NO_STRUCTURED_OUTPUT);
+  assert.deepEqual(g.out.orchestrator, { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.equal(g.out.error, undefined);
+
+  const none = newFrameFold();
+  foldFrame(none, { type: 'result', subtype: 'success', session_id: SID, num_turns: 1, structured_output: { outcome: 'undecided' }, result: '' } as never);
+  assert.equal(none.out.orchestrator, null);
+  assert.equal(none.out.error, NO_STRUCTURED_OUTPUT);
 });
 
 type Stdio = { command: string; args: string[]; env: Record<string, string> };
