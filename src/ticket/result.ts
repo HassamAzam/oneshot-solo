@@ -162,7 +162,7 @@ const covers = (a: { whole: string; key: string }, b: { whole: string; key: stri
 export function ledgerProblems(entries: LedgerEntry[], openFindings: string[], agents: AgentsConfig): string[] {
   if (entries.length === 0) return [NO_HANDOFF_ON_RECORD];
   const problems: string[] = [];
-  const reviewers = agents.review.map((r) => r.agent);
+  const reviewers = [...new Set(agents.review.map((r) => r.agent))];
   const isReview = (e: LedgerEntry): boolean => reviewers.includes(e.agent);
   const lastCommitAt = entries.findLastIndex((e) => commitsOf(e).length > 0);
 

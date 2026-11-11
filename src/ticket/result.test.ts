@@ -247,6 +247,8 @@ test('a [BLOCKER] in a reviewer\'s last completed report must be listed as open 
     entry('spec-conformance-agent', CLEAN, REVIEWERS), verify, mr];
   assert.deepEqual(problemsOf(standing), [`backend-reviewer-agent's last review holds a [BLOCKER] the result file does not list as open: ${BLOCKER}`]);
   assert.deepEqual(problemsOf(standing, [`Left open: ${BLOCKER}`]), []);
+  const twoRows = { ...cfg, review: [...cfg.review, { agent: 'backend-reviewer-agent', paths: ['common/**'] }] };
+  assert.equal(ledgerProblems(standing, [], twoRows).length, 1, 'a reviewer listed on two rows of the config is still one reviewer');
   assert.deepEqual(problemsOf(standing, ['left open:   [blocker] APPS/leaves/views.py:41 —  the list endpoint has no permission class Fix: add IsAuthenticated.']), [], 'compared without case, spacing or the Left open prefix');
   assert.deepEqual(problemsOf(standing, ['apps/leaves/views.py:41 — the list endpoint has no permission class']), [], 'an item copied without its tag still covers it');
   assert.deepEqual(problemsOf(standing, ['[BLOCKER] apps/leaves/views.py:99 — a different finding', '', '[BLOCKER]']).length, 1, 'another finding, an empty item and a bare tag cover nothing');
