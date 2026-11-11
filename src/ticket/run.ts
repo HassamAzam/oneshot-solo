@@ -323,6 +323,11 @@ export function earlierOf(existing: RunJournal): string {
  * would otherwise be assembled from the earlier run's summary, MR and open
  * findings, and be gated on stale data instead of on the missing file.
  *
+ * The earlier ticket file is not carried at all. Every attempt writes the
+ * ticket as it is now, and a copy from last time, sitting under the same name,
+ * would stand in for a write that failed: the agents would read the old ticket
+ * and nothing would say so.
+ *
  * The copy goes to a directory beside the artifacts dir first and is moved in
  * only once it is whole, so a copy that fails part-way leaves the new run's
  * artifacts as they were.
@@ -333,13 +338,16 @@ export function carryForward(archived: string | null, iid: number): boolean {
   if (!existsSync(from)) return false;
   const dest = artifactDir(iid);
   const staging = `${dest}.carry-${process.pid}`;
-  const resultName = basename(artifactFiles(dest, iid).result);
+  const names = artifactFiles(dest, iid);
+  const resultName = basename(names.result);
+  const ticketName = basename(names.ticket);
   const moved: string[] = [];
   try {
     rmSync(staging, { recursive: true, force: true });
     cpSync(from, staging, { recursive: true });
     mkdirSync(dest, { recursive: true });
     for (const name of readdirSync(staging)) {
+      if (name === ticketName) continue;
       const target = join(dest, name === resultName ? resultName.replace(/\.json$/, '.prev.json') : name);
       renameSync(join(staging, name), target);
       moved.push(target);

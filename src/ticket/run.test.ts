@@ -384,3 +384,16 @@ test('the ticket file the default prep writes opens with the line that says it i
   assert.equal(lines[1], '');
   assert.equal(lines[2], '## Ticket #44 — Invoice reminder');
 });
+
+test('carryForward leaves the earlier run\'s ticket file behind: every attempt writes its own', () => {
+  ensureRunDirs(45);
+  const archived = mkdtempSync(join(tmpdir(), 'solo-archived-'));
+  mkdirSync(join(archived, 'artifacts'), { recursive: true });
+  writeFileSync(join(archived, 'artifacts', '45-ticket.md'), 'the ticket as it was last time');
+  writeFileSync(join(archived, 'artifacts', '45-design.md'), 'design');
+  assert.equal(carryForward(archived, 45), true);
+  assert.equal(existsSync(artifactFiles(artifactDir(45), 45).ticket), false, 'a stale copy would hide a ticket file that failed to write');
+  assert.equal(readFileSync(join(artifactDir(45), '45-design.md'), 'utf8'), 'design');
+  assert.equal(readFileSync(join(archived, 'artifacts', '45-ticket.md'), 'utf8'), 'the ticket as it was last time', 'the archive keeps its own');
+  assert.deepEqual(readdirSync(dirname(artifactDir(45))).filter((n) => n.includes('.carry-')), [], 'nothing is left of the staging directory');
+});

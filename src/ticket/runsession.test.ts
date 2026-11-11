@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../lib/test-project-env.js';
@@ -9,7 +9,7 @@ import '../lib/test-scratch-home.js';
 import type { Options, query } from '@anthropic-ai/claude-agent-sdk';
 import { artifactDir, artifactFiles, projectConfig } from '../lib/config.js';
 import { ensureRunDirs } from '../lib/journal.js';
-import { parseLedger } from './handoffs.js';
+import { parseLedger, renderEntry } from './handoffs.js';
 import { runSessionWith, type SessionInput } from './session.js';
 
 process.env.ONESHOT_GITLAB_TOKEN = 'glpat-test';   // resolveToken() stops here: no desk file, no keychain lookup
@@ -95,4 +95,29 @@ test('the digest handed back after a compaction is rendered from the ledger as i
   const digest = afterCompaction as string;
   assert.ok(digest.startsWith('## Handoffs so far\n1. solo-design — design the change — completed\n   wrote: /art/9003-design.md\n   assumed: the cut-off is month end'));
   assert.ok(digest.includes('On disk: 9003-handoffs.md'));
+});
+
+test('the ledger file is there, empty, before the first dispatch; one carried from an earlier run is left as it is', async () => {
+  const fresh = 9004;
+  ensureRunDirs(fresh);
+  const ledger = artifactFiles(artifactDir(fresh), fresh).ledger;
+  assert.equal(existsSync(ledger), false);
+  let atFirstDispatch: string | null = null;
+  await runSessionWith(scripted(async function* stream() {
+    yield init;
+    atFirstDispatch = existsSync(ledger) ? readFileSync(ledger, 'utf8') : null;
+    yield { type: 'result', subtype: 'error_max_turns', session_id: SID, num_turns: 1, errors: [] };
+  }), input(fresh, worktree().path));
+  assert.equal(atFirstDispatch, '', 'an agent told to read the ledger finds a file, with nothing in it yet');
+
+  const cameBack = 9005;
+  ensureRunDirs(cameBack);
+  const carried = renderEntry({ n: 1, agent: 'solo-design', description: 'design', status: 'completed', startedAt: 1, endedAt: 2, brief: 'b', report: 'wrote: x', facts: '' });
+  const carriedLedger = artifactFiles(artifactDir(cameBack), cameBack).ledger;
+  writeFileSync(carriedLedger, carried);
+  await runSessionWith(scripted(async function* stream() {
+    yield init;
+    yield { type: 'result', subtype: 'error_max_turns', session_id: SID, num_turns: 1, errors: [] };
+  }), input(cameBack, worktree().path));
+  assert.equal(readFileSync(carriedLedger, 'utf8'), carried);
 });

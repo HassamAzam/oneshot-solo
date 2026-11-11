@@ -464,6 +464,17 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
   };
   const env = sessionEnv(input);
   const c = promptContext(input);
+  const ledgerPath = artifactFiles(artifactDir(iid), iid).ledger;
+  // Every agent is told the ledger's path when it starts, and an agent pointed
+  // at a file that is not there may refuse its task. So the file is there from
+  // the first dispatch on — empty on a fresh run, and left as it is when an
+  // earlier attempt or an earlier run already wrote to it.
+  try {
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    appendFileSync(ledgerPath, '');
+  } catch (err) {
+    log.warn(`ticket #${iid}: could not create the handoff ledger`, { error: (err as Error)?.message ?? String(err) });
+  }
   const handoffs = handoffHooks({
     facts: (agentType) => agentFacts(c, agentType),
     // Rendered when it is asked for: after a compaction the session needs the
@@ -471,7 +482,7 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
     digest: () => runDigest({ artifactsDir: artifactDir(iid), iid, worktree: input.worktree, base: projectConfig().branches.base, earlier: input.earlier }),
     cfg: projectConfig().agents,
     git: gitFacts(input.worktree, projectConfig().branches.base),
-    ledgerPath: artifactFiles(artifactDir(iid), iid).ledger,
+    ledgerPath,
     tee,
   });
 
