@@ -261,6 +261,12 @@ export interface PhaseReport {
   entries: TranscriptEntry[];
   /** This attempt's rows, orchestrator first; empty when the attempt was never measured. */
   sessions: SessionRow[];
+  /**
+   * The SDK's own total for the chain this attempt ends — this attempt and every
+   * one it resumed — and whether that chain's rows add up to it. Null when the
+   * attempt does not end a chain, or the chain has no result frame.
+   */
+  sdk: { total: TokenCount; attempts: number; reconciled: boolean } | null;
 }
 
 export interface ReportModel {
@@ -504,7 +510,7 @@ function checkpointsIn(parsed: ParsedTranscript): string[] {
  * yet; its clock runs only while the conductor holding the run is alive, so a
  * dead conductor's last attempt does not read as hours long.
  */
-function phaseFrom(rec: PhaseRecord, parsed: ParsedTranscript, file: string, live: boolean, sessions: SessionRow[]): PhaseReport {
+function phaseFrom(rec: PhaseRecord, parsed: ParsedTranscript, file: string, live: boolean, sessions: SessionRow[], sdk: PhaseReport['sdk']): PhaseReport {
   const end = rec.endedAt ?? (live && rec.status === 'running' ? Date.now() : rec.startedAt);
   return {
     phase: rec.phase,
@@ -526,6 +532,7 @@ function phaseFrom(rec: PhaseRecord, parsed: ParsedTranscript, file: string, liv
     agents: parsed.agents,
     entries: parsed.entries,
     sessions,
+    sdk,
   };
 }
 
@@ -559,6 +566,7 @@ function orphanPhase(parsed: ParsedTranscript, file: string): PhaseReport {
     agents: parsed.agents,
     entries: parsed.entries,
     sessions: [],
+    sdk: null,
   };
 }
 
@@ -581,8 +589,12 @@ function measured(records: PhaseRecord[], tees: string[]): PhaseRecord[] {
  * by position for the split and given their own lap back afterwards. Every
  * string in a row came from a model or a ticket and goes through clean().
  */
-function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; run: ReturnType<typeof runSessions> } {
+function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; sdk: Array<PhaseReport['sdk']>; run: ReturnType<typeof runSessions> } {
   const run = runSessions(records.map((rec, i) => ({ ...rec, lap: i })));
+  const sdk = records.map((_, i) => {
+    const chain = run.chains.find((c) => c.lap === i);
+    return chain ? { total: chain.sdkTotal, attempts: chain.attempts, reconciled: chain.reconciled } : null;
+  });
   const perAttempt = records.map((rec, i) => {
     const mine = run.rows.filter((r) => r.lap === i);
     if (!mine.some((r) => r.kind !== 'other')) return [];
@@ -592,7 +604,7 @@ function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; run:
       model: clean(r.model, 80), status: clean(r.status, 40), toolUseId: r.toolUseId === null ? null : clean(r.toolUseId, 80),
     }));
   });
-  return { perAttempt, run };
+  return { perAttempt, sdk, run };
 }
 
 /**
@@ -660,12 +672,12 @@ export function buildReportModel(dir: string): ReportModel | null {
       const file = `${rec.phase}-lap${rec.lap}.jsonl`;
       return unused.delete(file) ? file : '';
     });
-    const { perAttempt, run } = sessionRows(measured(records, found.map((f) => (f ? join(transcripts, f) : ''))));
+    const { perAttempt, sdk, run } = sessionRows(measured(records, found.map((f) => (f ? join(transcripts, f) : ''))));
     const parsed: ParsedTranscript[] = [];
     const phases: PhaseReport[] = records.map((rec, i) => {
       const p = found[i] ? readTranscript(join(transcripts, found[i]!)) : EMPTY;
       parsed.push(p);
-      return phaseFrom(rec, p, found[i]!, summary?.live ?? false, perAttempt[i]!);
+      return phaseFrom(rec, p, found[i]!, summary?.live ?? false, perAttempt[i]!, sdk[i] ?? null);
     });
     for (const file of files) {
       if (!unused.has(file)) continue;
@@ -785,6 +797,7 @@ tr.srow{cursor:pointer}
 tr.srow:hover td{background:#f2f6fb}
 tr.srow.open td{background:#eef4fc}
 tr.stotal td{font-weight:600;border-top:1px solid #cfd6de;background:#f4f6f8}
+tr.ssdk td{color:#6b7480;background:#f4f6f8}
 .sessions td.approx{color:#7a5606}
 .sessions .sub{color:#6b7480;font-weight:400}
 .handoff{padding:8px 12px}
@@ -870,6 +883,7 @@ function bar(e){
 }
 var INEXACT_SESSION='this session\u2019s transcript could not be read: counted from the tee, short on output';
 var INEXACT_TOTAL='the sum includes an estimate or an unknown part';
+var UNRECONCILED='the rows add up to a different total than the SDK reports for this chain: one of them is over-counted';
 function marked(td,why){td.classList.add('approx');td.textContent='~'+td.textContent;td.title=why;return td;}
 function tokenCells(row,r,why){
   ['input','output','cacheRead','cacheWrite'].forEach(function(key){
@@ -933,9 +947,23 @@ function totalRow(tb,p){
   cell(row,'num',dur(p.durationMs)||'—');
   cell(row,'num',String(turnsSum));
   cell(row,null,'');
-  tokenCells(row,{tokens:t,exact:exact},INEXACT_TOTAL);
+  var differs=!!p.sdk&&!p.sdk.reconciled;
+  tokenCells(row,{tokens:t,exact:exact&&!differs},differs?UNRECONCILED:INEXACT_TOTAL);
   var c=cell(row,'num',money(cost));
   if(cost!=null&&!costKnown)marked(c,INEXACT_TOTAL);
+  cell(row,null,'');
+  tb.appendChild(row);
+}
+function sdkRow(tb,p){
+  if(!p.sdk)return;
+  var row=el('tr','ssdk');
+  cell(row,null,'');
+  var who=cell(row,null,'SDK total');
+  who.title='what the SDK itself counted for this session and every agent it dispatched';
+  if(p.sdk.attempts>1)who.appendChild(el('span','sub',' — this attempt and the '+(p.sdk.attempts-1)+' it resumed'));
+  for(var i=0;i<5;i++)cell(row,null,'');
+  tokenCells(row,{tokens:p.sdk.total,exact:true});
+  cell(row,null,'');
   cell(row,null,'');
   tb.appendChild(row);
 }
@@ -949,6 +977,7 @@ function sessions(box,p){
   var tb=el('tbody');
   p.sessions.forEach(function(r){sessionRow(tb,r,p);});
   totalRow(tb,p);
+  sdkRow(tb,p);
   t.appendChild(tb);
   box.appendChild(t);
 }

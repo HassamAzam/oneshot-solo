@@ -144,6 +144,8 @@ const subtractFloored = (a: TokenCount, b: TokenCount): TokenCount => ({
   input: Math.max(0, a.input - b.input), output: Math.max(0, a.output - b.output),
   cacheRead: Math.max(0, a.cacheRead - b.cacheRead), cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite),
 });
+const exceeds = (a: TokenCount, b: TokenCount): boolean =>
+  a.input > b.input || a.output > b.output || a.cacheRead > b.cacheRead || a.cacheWrite > b.cacheWrite;
 const fromApiUsage = (u: Record<string, unknown>): TokenCount => ({
   input: count(u.input_tokens), output: count(u.output_tokens),
   cacheRead: count(u.cache_read_input_tokens), cacheWrite: count(u.cache_creation_input_tokens),
@@ -368,8 +370,24 @@ export interface SessionRow {
   toolUseId: string | null;
 }
 
+/** A chain that ended with a result frame: the SDK's own total, and whether the chain's rows add up to it. */
+export interface ChainTotal {
+  /** The lap of the chain's last attempt, where its remainder row sits. */
+  lap: number;
+  /** How many attempts the chain holds; the SDK's total covers all of them. */
+  attempts: number;
+  /** The SDK's `modelUsage`, summed over models. */
+  sdkTotal: TokenCount;
+  /** Every row of the chain, remainder included, summed. */
+  rowsTotal: TokenCount;
+  /** True when the two are the same, count for count. False means a row holds more than the SDK reports in all. */
+  reconciled: boolean;
+}
+
 export interface RunSessions {
   rows: SessionRow[];
+  /** One entry per chain that has an SDK total, in order. */
+  chains: ChainTotal[];
   /** Per chain the SDK's `modelUsage`, else the chain's rows; summed over chains. */
   total: TokenCount;
   /** The SDK's own cost of each chain, summed; null when any chain has no result frame. */
@@ -467,9 +485,15 @@ function splitCost(entries: Array<[string, Record<string, unknown>]>, rows: Sess
  * is the total minus every row of the chain, floored at 0, shown once on the
  * last attempt. Otherwise the chain is partial: its total is its rows, its
  * remainder is unknown and nothing in it is costed.
+ *
+ * The rows are meant to add up to the SDK's total, and that has to be able to
+ * fail visibly. When the rows of a chain hold more than its total in any
+ * count, the remainder was floored rather than measured: it is not exact, and
+ * the chain is reported as not reconciled, with both totals.
  */
 export function runSessions(phases: PhaseRecord[]): RunSessions {
   const rows: SessionRow[] = [];
+  const chains: ChainTotal[] = [];
   let total = zeroTokens();
   let costUsd: number | null = 0;
   let partial = false;
@@ -484,9 +508,12 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
     };
     if (entries) {
       const chainTotal = entries.reduce((t, [, u]) => addTokens(t, modelTokens(u)), zeroTokens());
+      const overrun = exceeds(used, chainTotal);
       other.tokens = subtractFloored(chainTotal, used);
-      // A row counted from the tee is short on output, so what is left over is overstated by the same amount.
-      other.exact = chainRows.every((r) => r.exact);
+      // A row counted from the tee is short on output, so what is left over is overstated by the same amount;
+      // and rows that hold more than the total leave a remainder that was floored, not measured.
+      other.exact = chainRows.every((r) => r.exact) && !overrun;
+      chains.push({ lap: last.lap, attempts: chain.length, sdkTotal: chainTotal, rowsTotal: addTokens(used, other.tokens), reconciled: !overrun });
       splitCost(entries, chainRows, other);
       total = addTokens(total, chainTotal);
       if (costUsd !== null) costUsd += typeof last.costUsd === 'number' ? count(last.costUsd) : entries.reduce((n, [, u]) => n + count(u.costUSD), 0);
@@ -500,7 +527,7 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
   const orchestratorRows = rows.filter((r) => r.kind === 'orchestrator');
   const weightedTotal = weighted(total);
   return {
-    rows, total, costUsd, partial,
+    rows, chains, total, costUsd, partial,
     handoffs: rows.filter((r) => r.kind === 'handoff').length,
     orchestratorShare: orchestratorRows.length > 0 && weightedTotal > 0
       ? orchestratorRows.reduce((n, r) => n + weighted(r.tokens ?? zeroTokens()), 0) / weightedTotal

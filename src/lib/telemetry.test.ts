@@ -317,3 +317,28 @@ test('runSummary measures a running run\'s unrecorded attempt from its tee; a fi
   assert.equal(live.tokens, 10);
   assert.equal(runSummary({ ...j, status: 'done' as const, stoppedAt: 3000 }, dir).handoffs, 0);
 });
+
+test('runSessions: rows that add up to more than the SDK total are not reconciled, and the remainder is not called exact', () => {
+  const over = { ...HANDOFF, tokens: { input: 4, output: 900, cacheRead: 9000, cacheWrite: 2500 } };          // with ORCH: 1,080 out, 12,100 cache read
+  const sdk = { 'claude-fable-5-1': MODEL_USAGE['claude-fable-5-1'], 'claude-sonnet-5-5': MODEL_USAGE['claude-sonnet-5-5'] };   // 580 out, 5,100 cache read
+  const s = runSessions([rec(0, { modelUsage: sdk, costUsd: 0.6, orchestrator: ORCH, handoffs: [over] })] as never);
+  const other = s.rows.find((r) => r.kind === 'other')!;
+  assert.deepEqual(other.tokens, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(other.exact, false, 'a remainder floored at zero is not a measured zero');
+  assert.deepEqual(s.chains, [{ lap: 0, attempts: 1, reconciled: false,
+    sdkTotal: { input: 8, output: 580, cacheRead: 5100, cacheWrite: 5900 }, rowsTotal: { input: 8, output: 1080, cacheRead: 12100, cacheWrite: 5900 } }]);
+
+  const good = runSessions([rec(0, { modelUsage: MODEL_USAGE, costUsd: 0.601, orchestrator: ORCH, handoffs: [HANDOFF] })] as never);
+  const total = { input: 1008, output: 600, cacheRead: 5100, cacheWrite: 5900 };
+  assert.deepEqual(good.chains, [{ lap: 0, attempts: 1, reconciled: true, sdkTotal: total, rowsTotal: total }]);
+  assert.equal(good.rows.find((r) => r.kind === 'other')!.exact, true);
+  assert.deepEqual(runSessions([rec(0, { status: 'infra', orchestrator: ORCH, handoffs: [HANDOFF] })] as never).chains, [], 'no result frame: no SDK total to hold the rows to');
+});
+
+test('runSessions: a resumed chain has one SDK total, on its last attempt, covering every attempt in it', () => {
+  const o = { turns: 1, tokens: { input: 1, output: 10, cacheRead: 100, cacheWrite: 1000 }, exact: true, model: 'claude-fable-5-1' };
+  const chain = { 'claude-fable-5-1': { inputTokens: 2, outputTokens: 25, cacheReadInputTokens: 200, cacheCreationInputTokens: 2000, costUSD: 0.8 } };
+  const s = runSessions([rec(0, { status: 'infra', orchestrator: o, handoffs: [] }), rec(1, { resumed: true, modelUsage: chain, costUsd: 0.8, orchestrator: o, handoffs: [] })] as never);
+  const total = { input: 2, output: 25, cacheRead: 200, cacheWrite: 2000 };
+  assert.deepEqual(s.chains, [{ lap: 1, attempts: 2, reconciled: true, sdkTotal: total, rowsTotal: total }]);
+});

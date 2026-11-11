@@ -172,3 +172,81 @@ test('the artifact links follow the reading order and include the earlier run\'s
   assert.deepEqual(buildReportModel(dir)!.artifacts.map((a) => a.name),
     ['414-ticket.md', '414-repro.md', '414-design.md', '414-plan.md', 'cases.json', '414-verify.md', '414-handoffs.md', '414-result.json', '414-result.prev.json']);
 });
+
+/** A stand-in for the page: enough of `document` for the viewer script to build its rows into. */
+class FakeElement {
+  children: FakeElement[] = [];
+  className = '';
+  textContent = '';
+  title = '';
+  colSpan = 0;
+  private listeners: Record<string, Array<() => void>> = {};
+  constructor(readonly tag: string) {}
+  classList = {
+    add: (c: string) => { if (!this.className.split(' ').includes(c)) this.className = `${this.className} ${c}`.trim(); },
+    toggle: (c: string) => { const all = this.className.split(' ').filter(Boolean); this.className = (all.includes(c) ? all.filter((x) => x !== c) : [...all, c]).join(' '); },
+  };
+  appendChild(child: FakeElement): FakeElement { this.children.push(child); return child; }
+  addEventListener(type: string, fn: () => void): void { (this.listeners[type] ??= []).push(fn); }
+  remove(): void {}
+  click(): void { for (const fn of this.listeners.click ?? []) fn(); }
+  all(): FakeElement[] { return [this, ...this.children.flatMap((c) => c.all())]; }
+  text(): string { return this.textContent + this.children.map((c) => c.text()).join(''); }
+}
+
+/** Runs the page's own script over its own payload and opens every attempt, as a reader clicking each row would. */
+function drawn(html: string): FakeElement {
+  const [, payload, script] = /<script type="application\/json" id="payload">([\s\S]*?)<\/script>\s*<script>([\s\S]*?)<\/script>/.exec(html)!;
+  const rows = new FakeElement('tbody');
+  const document = { createElement: (tag: string) => new FakeElement(tag), getElementById: (id: string) => (id === 'payload' ? { textContent: payload } : rows) };
+  new Function('document', script!)(document);
+  for (const row of rows.children.filter((r) => r.className.split(' ').includes('row'))) row.click();
+  return rows;
+}
+
+const fable = (o: number, cr: number) => ({ inputTokens: 4, outputTokens: o, cacheReadInputTokens: cr, cacheCreationInputTokens: 3400, costUSD: 0.5 });
+const sonnet = { inputTokens: 4, outputTokens: 400, cacheReadInputTokens: 2000, cacheCreationInputTokens: 2500, costUSD: 0.1 };
+function measuredRun(handoffTokens: { input: number; output: number; cacheRead: number; cacheWrite: number }): string {
+  const dir = mkdtempSync(join(tmpdir(), 'solo-report-'));
+  mkdirSync(join(dir, 'transcripts'), { recursive: true }); mkdirSync(join(dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ runId: 'r-1', iid: 415, project: 'p', title: 'Invoice reminder', url: 'u', createdAt: 1000, status: 'done', stoppedAt: 8000,
+    phases: [{ phase: 'ticket', lap: 0, status: 'ok', startedAt: 1000, endedAt: 7000, model: 'claude-fable-5-1', turns: 2, costUsd: 0.6,
+      modelUsage: { 'claude-fable-5-1': fable(180, 3100), 'claude-sonnet-5-5': sonnet },
+      orchestrator: { turns: 2, tokens: { input: 4, output: 180, cacheRead: 3100, cacheWrite: 3400 }, exact: true, model: 'claude-fable-5-1' },
+      handoffs: [{ n: 1, toolUseId: 'tu1', agentId: 'a1', agent: 'backend-agent', description: 'step 1', model: 'claude-sonnet-5-5', status: 'completed', startedAt: 2000, endedAt: 5200,
+        durationMs: 2900, turns: 2, toolUses: 3, tokens: handoffTokens, exact: true, contextTokens: 2602, briefChars: 26, reportChars: 18 }] }] }));
+  return dir;
+}
+const cellsOf = (row: FakeElement): string[] => row.children.map((td) => td.text());
+
+test('the run page shows the SDK\'s own total under the sum, and marks the sum when the rows add up to something else', () => {
+  const m = buildReportModel(measuredRun({ input: 4, output: 900, cacheRead: 9000, cacheWrite: 2500 }))!;
+  assert.deepEqual(m.phases[0]!.sdk, { attempts: 1, reconciled: false, total: { input: 8, output: 580, cacheRead: 5100, cacheWrite: 5900 } });
+  const rows = drawn(renderHtml(m)).all();
+  const sum = rows.find((r) => r.tag === 'tr' && r.className.split(' ').includes('stotal'))!;
+  const sdk = rows.find((r) => r.tag === 'tr' && r.className.split(' ').includes('ssdk'))!;
+  assert.ok(sum && sdk, 'both rows are drawn');
+  assert.deepEqual(cellsOf(sum).slice(7, 11), ['~8', '~1k', '~12k', '~6k'], 'the sum of the rows, marked');
+  assert.ok(sum.children.slice(7, 11).every((td) => /SDK/.test(td.title)), 'the mark says the rows and the SDK disagree');
+  assert.equal(cellsOf(sdk)[1], 'SDK total');
+  assert.deepEqual(cellsOf(sdk).slice(7, 11), ['8', '580', '5k', '6k'], 'the SDK\'s own four counts, unmarked');
+  const table = rows.find((r) => r.tag === 'tbody' && r.children.includes(sum))!;
+  assert.equal(table.children.indexOf(sdk), table.children.indexOf(sum) + 1, 'directly under the sum');
+});
+
+test('the run page: rows that add up to the SDK\'s total leave the sum unmarked, and an attempt with no SDK total has no such row', () => {
+  const m = buildReportModel(measuredRun({ input: 4, output: 400, cacheRead: 2000, cacheWrite: 2500 }))!;
+  assert.deepEqual(m.phases[0]!.sdk, { attempts: 1, reconciled: true, total: { input: 8, output: 580, cacheRead: 5100, cacheWrite: 5900 } });
+  const rows = drawn(renderHtml(m)).all();
+  const sum = rows.find((r) => r.tag === 'tr' && r.className.split(' ').includes('stotal'))!;
+  assert.deepEqual(cellsOf(sum).slice(7, 11), ['8', '580', '5k', '6k']);
+  assert.deepEqual(cellsOf(rows.find((r) => r.className.split(' ').includes('ssdk'))!).slice(7, 11), ['8', '580', '5k', '6k']);
+
+  const dir = measuredRun({ input: 4, output: 400, cacheRead: 2000, cacheWrite: 2500 });
+  const journal = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as { phases: Array<Record<string, unknown>> };
+  delete journal.phases[0]!.modelUsage; journal.phases[0]!.status = 'infra';
+  writeFileSync(join(dir, 'run.json'), JSON.stringify(journal));
+  const partial = buildReportModel(dir)!;
+  assert.equal(partial.phases[0]!.sdk, null);
+  assert.equal(drawn(renderHtml(partial)).all().some((r) => r.className.split(' ').includes('ssdk')), false);
+});
