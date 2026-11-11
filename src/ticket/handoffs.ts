@@ -133,15 +133,34 @@ export function routingLines(report: string, max = DEFAULT_ROUTING_LINES): strin
 
 const ENDED_CLEANLY = 'finished';
 
+/** The run a ticket came back from: how it ended (`finished`, or why it stopped) and how many of the ledger's entries are its. */
+export interface EarlierRun { how: string; entries: number }
+
+/** The line a digest puts where the earlier run's entries end. */
+function earlierMark(earlier: EarlierRun): string {
+  const how = oneLine(earlier.how).trim();
+  return how === ENDED_CLEANLY ? '— the earlier run finished here; its MR is open —' : `— the earlier run ended here: ${how} —`;
+}
+
 /**
  * The text a later session starts from: each handoff with the lines that
- * matter, what is on disk and on the branch, and how an earlier run ended.
- * Empty when there is no handoff to report, so a fresh ticket gets no preamble.
+ * matter, then what is on disk and on the branch. Empty when there is no
+ * handoff to report, so a fresh ticket gets no preamble.
+ *
+ * When the ticket came back from an earlier run, one line marks where that
+ * run's entries end — after the last of them, or before the first entry when
+ * none was carried. The mark sits in place rather than at the end because the
+ * digest is rebuilt for every attempt: once this run has made handoffs of its
+ * own, a session has to see that they come after the earlier run's end, or it
+ * would start the comeback over.
  */
-export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; commits: string[] }, earlier?: string): string {
+export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; commits: string[] }, earlier?: EarlierRun): string {
   if (entries.length === 0) return '';
+  const mark = earlier ? earlierMark(earlier) : undefined;
+  const carried = earlier && Number.isFinite(earlier.entries) ? Math.min(Math.max(0, earlier.entries), entries.length) : 0;
   const lines = ['## Handoffs so far'];
-  for (const e of entries) {
+  entries.forEach((e, at) => {
+    if (mark !== undefined && at === carried) lines.push(mark);
     lines.push(`${e.n}. ${e.agent} — ${oneLine(e.description)} — ${e.status}`);
     const { kept, dropped } = routed(e.report, DEFAULT_ROUTING_LINES);
     const detail = [
@@ -150,21 +169,24 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
       ...e.facts.split('\n').filter(Boolean),
     ];
     for (const line of detail) lines.push(`   ${line}`);
-  }
+  });
+  if (mark !== undefined && carried === entries.length) lines.push(mark);
   lines.push(`On disk: ${disk.artifacts.length > 0 ? disk.artifacts.join(', ') : 'nothing yet'}`);
   lines.push(`Commits on the branch: ${disk.commits.length > 0 ? disk.commits.join(', ') : 'none'}`);
-  if (earlier !== undefined) {
-    lines.push(earlier === ENDED_CLEANLY ? 'The earlier run finished; its MR is open.' : `The earlier run stopped: ${earlier}`);
-  }
   lines.push('Carry on from here by your rules.');
   return lines.join('\n');
+}
+
+/** The entries of the ledger at `file`; none when it is missing or cannot be read. */
+export function readLedger(file: string): LedgerEntry[] {
+  try { return parseLedger(readFileSync(file, 'utf8')); } catch { return []; }
 }
 
 /** The run's artifacts in the order the digest lists them; the ticket file is always there and says nothing. */
 const DIGEST_ARTIFACTS: Array<keyof ArtifactFiles> = ['repro', 'design', 'plan', 'cases', 'verify', 'result', 'ledger'];
 
-/** Where a run's digest is read from, and how an earlier run of the ticket ended when this run carries on from one. */
-export interface DigestSource { artifactsDir: string; iid: number; worktree: string; base: string; earlier?: string }
+/** Where a run's digest is read from, and the earlier run of the ticket when this run carries on from one. */
+export interface DigestSource { artifactsDir: string; iid: number; worktree: string; base: string; earlier?: EarlierRun }
 
 /**
  * The digest of a run as its files stand at the moment of the call: the
@@ -175,7 +197,7 @@ export interface DigestSource { artifactsDir: string; iid: number; worktree: str
  */
 export function runDigest(source: DigestSource): string {
   const files = artifactFiles(source.artifactsDir, source.iid);
-  const entries = parseLedger(existsSync(files.ledger) ? readFileSync(files.ledger, 'utf8') : '');
+  const entries = readLedger(files.ledger);
   // digestOf is empty without a handoff; git is not asked for a digest nobody will read.
   if (entries.length === 0) return '';
   const artifacts = DIGEST_ARTIFACTS.map((k) => files[k]).filter((f) => existsSync(f)).map((f) => basename(f));

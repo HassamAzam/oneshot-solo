@@ -132,6 +132,8 @@ export interface RunJournal {
   continues?: string;
   /** A comeback: how the earlier run ended — its blocked reason, or `finished`. */
   earlier?: string;
+  /** A comeback: how many of the ledger's entries were carried from the earlier run; the rest are this run's. */
+  earlierEntries?: number;
   phases: PhaseRecord[];
 }
 

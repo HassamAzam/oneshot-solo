@@ -39,7 +39,7 @@ import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
-import { runDigest, type DigestSource } from './handoffs.js';
+import { readLedger, runDigest, type DigestSource, type EarlierRun } from './handoffs.js';
 import { ticketBlock } from './prompt.js';
 import { classify, type Outcome } from './outcome.js';
 import { finish } from './finish.js';
@@ -354,6 +354,33 @@ export function carryForward(archived: string | null, iid: number): boolean {
   }
 }
 
+/**
+ * The earlier run a journal says its run carries on from, or undefined when it
+ * is not a comeback. A conductor that restarts and resumes the run reads the
+ * boundary back from here, so the digest keeps its mark.
+ */
+export function earlierRunOf(j: RunJournal): EarlierRun | undefined {
+  if (typeof j.earlier !== 'string') return undefined;
+  return { how: j.earlier, entries: Number.isInteger(j.earlierEntries) ? j.earlierEntries! : 0 };
+}
+
+/**
+ * Carry an earlier run's artifacts into the new run and put on record what was
+ * carried: the run it continues, how that run ended, and how many ledger
+ * entries are that run's — counted now, before this run appends its own.
+ * Undefined, with nothing recorded, when there was nothing to carry.
+ */
+export function recordComeback(existing: RunJournal, archived: string | null, iid: number): EarlierRun | undefined {
+  if (!carryForward(archived, iid)) {
+    log.info(`#${iid} came back on run ${existing.runId}'s branch with nothing carried from it — starting clean`);
+    return undefined;
+  }
+  const earlier: EarlierRun = { how: earlierOf(existing), entries: readLedger(artifactFiles(artifactDir(iid), iid).ledger).length };
+  updateJournal(iid, { continues: existing.runId, earlier: earlier.how, earlierEntries: earlier.entries });
+  log.info(`#${iid} carries on from run ${existing.runId} (${earlier.how.replace(/\s+/g, ' ').slice(0, 120)}), ${earlier.entries} handoff(s) on its ledger`);
+  return earlier;
+}
+
 /** The latest session id the journal recorded, for resuming its conversation. */
 function lastSessionId(j: RunJournal): string | undefined {
   return [...j.phases].reverse().find((p) => p.sessionId)?.sessionId;
@@ -368,9 +395,11 @@ function lastSessionId(j: RunJournal): string | undefined {
  *
  * A fresh claim archives the earlier run's directory. When the lease
  * re-attaches that run's branch (isComeback), the archived artifacts are
- * carried into the new run, the journal records which run it `continues` and
- * how that one ended, and every attempt's digest ends with it — so the
- * orchestrator carries on from the earlier run's notes as well as its commits.
+ * carried into the new run, the journal records which run it `continues`, how
+ * that one ended and how many ledger entries are its, and every attempt's
+ * digest marks where it ended — so the orchestrator carries on from the
+ * earlier run's notes as well as its commits. A run resumed after its
+ * conductor died reads the same record back from its journal.
  */
 export async function runTicket(iid: number, opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<RunJournal['status']> {
   const issue = await getIssue(iid);
@@ -419,16 +448,11 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     // Compiles while the model plans; a failure here is a slower run, not a broken one.
     startRunApp({ iid, runId, worktree: lease.worktree, port });
 
-    let earlier: string | undefined;
-    if (existing && isComeback(existing, resuming, lease)) {
-      if (carryForward(archived, iid)) {
-        earlier = earlierOf(existing);
-        updateJournal(iid, { continues: existing.runId, earlier });
-        log.info(`#${iid} carries on from run ${existing.runId} (${earlier.slice(0, 120)})`);
-      } else {
-        log.info(`#${iid} came back on run ${existing.runId}'s branch with nothing carried from it — starting clean`);
-      }
-    }
+    // A resumed run reads what it carries on from back from its own journal;
+    // a ticket that has just come back carries it now and records it.
+    let earlier: EarlierRun | undefined;
+    if (resuming) earlier = earlierRunOf(existing);
+    else if (existing && isComeback(existing, resuming, lease)) earlier = recordComeback(existing, archived, iid);
 
     // Asked once, for mr-gate and the GitLab server's one-entry allowlist. When GitLab cannot
     // answer, mr-gate holds the MR writes to the path and the server runs without an allowlist.

@@ -150,3 +150,11 @@ test('a run that stopped on a handoff\'s own line has that handoff dispatched ag
   const p = orchestratorPrompt(ctx);
   assert.ok(p.includes('when the earlier run stopped on a handoff\'s own line — a `verdict: not-reproduced`, a `could not:` — that handoff is dispatched again first, because the person who sent the ticket back has answered it'));
 });
+
+test('the orchestrator is told what the mark in a digest means', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('`— the earlier run … here —`'), 'the mark is named');
+  assert.ok(p.includes('With no handoff after the mark'), 'nothing after it: the ticket has only just come back');
+  assert.ok(p.includes('With handoffs after the mark, this run is already under way: carry on from the last of them'));
+  assert.ok(p.length < 9000, `the orchestrator prompt is ${p.length} characters`);
+});

@@ -42,7 +42,7 @@ import {
   type OrchestratorResult, type TicketResult,
 } from './types.js';
 import { hooksFor } from './hooks.js';
-import { gitFacts, handoffHooks, runDigest, type HandoffHooks } from './handoffs.js';
+import { gitFacts, handoffHooks, runDigest, type EarlierRun, type HandoffHooks } from './handoffs.js';
 import { agentFacts, firstMessage, orchestratorPrompt, stageAgents, type PromptContext } from './prompt.js';
 import { assembleResult } from './result.js';
 import { ORCHESTRATOR, orchestratorTools, roster } from './roster.js';
@@ -56,8 +56,8 @@ export interface SessionInput {
   previousAttempt: boolean;
   /** The digest of the ledger as it stood when this attempt started: what the first message carries. */
   digest?: string;
-  /** How the run this one carries on from ended, when the ticket came back; every digest of this run says so. */
-  earlier?: string;
+  /** The run this one carries on from, when the ticket came back; every digest of this run marks where it ended. */
+  earlier?: EarlierRun;
   /**
    * External cancellation, kept from runPhase. An abort through it is the
    * conductor withdrawing the session, which reports `aborted` — never a

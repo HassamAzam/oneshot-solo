@@ -7,8 +7,10 @@ import { dirname, join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
 import {
-  attemptLoop, carryForward, decideClaim, earlierOf, isComeback, leaseFor, outcomeOf, CLAIM_COOLDOWN_MS, type AttemptPrep, type LeaseDeps,
+  attemptLoop, carryForward, decideClaim, earlierOf, earlierRunOf, isComeback, leaseFor, outcomeOf, recordComeback, CLAIM_COOLDOWN_MS,
+  type AttemptPrep, type LeaseDeps,
 } from './run.js';
+import { renderEntry } from './handoffs.js';
 import { artifactDir, artifactFiles } from '../lib/config.js';
 import { readJournal, ensureRunDirs, writeJournal, type RunJournal } from '../lib/journal.js';
 import { foldFrame, newFrameFold } from './session.js';
@@ -324,4 +326,50 @@ test('a prep whose every step throws still runs the attempt, with an empty diges
   assert.equal(final.sessionId, 's-36');
   assert.deepEqual(digests, ['']);
   assert.equal(readJournal(36)!.phases[0]!.orchestrator!.turns, 0);
+});
+
+const ledgerEntry = (n: number, agent: string) => renderEntry({ n, agent, description: `${agent} handoff`, status: 'completed', startedAt: 1, endedAt: 2, brief: 'b', report: 'wrote: x', facts: '' });
+
+test('a comeback records which run it carries on from, how that run ended, and how many ledger entries are that run\'s', () => {
+  ensureRunDirs(41);
+  writeJournal({ runId: 'r-new', iid: 41, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  const archived = mkdtempSync(join(tmpdir(), 'solo-archived-'));
+  mkdirSync(join(archived, 'artifacts'), { recursive: true });
+  writeFileSync(join(archived, 'artifacts', '41-handoffs.md'), ledgerEntry(1, 'solo-design') + ledgerEntry(2, 'solo-plan') + ledgerEntry(3, 'backend-agent'));
+  const earlierRun = { runId: 'r-old', iid: 41, branch: 'oneshot/ticket-41-x', status: 'blocked', blockedWhy: 'step 2 failed twice:\ncould not: no such model', phases: [] } as never as RunJournal;
+  assert.deepEqual(recordComeback(earlierRun, archived, 41), { how: 'step 2 failed twice:\ncould not: no such model', entries: 3 });
+  const j = readJournal(41)!;
+  assert.equal(j.continues, 'r-old');
+  assert.equal(j.earlier, 'step 2 failed twice:\ncould not: no such model');
+  assert.equal(j.earlierEntries, 3);
+  assert.deepEqual(earlierRunOf(j), { how: 'step 2 failed twice:\ncould not: no such model', entries: 3 }, 'a conductor that restarts reads the same boundary back');
+});
+
+test('a comeback with nothing to carry records nothing; an earlier run with no ledger carried none of its entries', () => {
+  ensureRunDirs(42);
+  writeJournal({ runId: 'r-new', iid: 42, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  const earlierRun = { runId: 'r-old', iid: 42, branch: 'b', status: 'done', phases: [] } as never as RunJournal;
+  assert.equal(recordComeback(earlierRun, null, 42), undefined);
+  assert.equal(readJournal(42)!.continues, undefined);
+  assert.equal(earlierRunOf(readJournal(42)!), undefined);
+  const archived = mkdtempSync(join(tmpdir(), 'solo-archived-'));
+  mkdirSync(join(archived, 'artifacts'), { recursive: true });
+  writeFileSync(join(archived, 'artifacts', '42-design.md'), 'design');
+  assert.deepEqual(recordComeback(earlierRun, archived, 42), { how: 'finished', entries: 0 });
+  assert.equal(readJournal(42)!.earlierEntries, 0);
+  assert.deepEqual(earlierRunOf({ ...readJournal(42)!, earlierEntries: undefined }), { how: 'finished', entries: 0 }, 'a journal that recorded no count');
+});
+
+test('the earlier run reaches every attempt, so each digest can mark where it ended', async () => {
+  ensureRunDirs(43);
+  writeJournal({ runId: 'r-43', iid: 43, project: 'p', title: 't', url: 'u', createdAt: Date.now(), status: 'running', pid: process.pid, phases: [] } as RunJournal);
+  const seen: unknown[] = [];
+  const earlier = { how: 'needs a schema decision', entries: 4 };
+  const prep: AttemptPrep = { writeTicket: () => {}, digest: (ctx) => { seen.push(ctx.earlier); return ''; }, telemetry: () => ({ orchestrator: { turns: 0, tokens: ZERO, exact: true, model: '' }, handoffs: [] }) };
+  let n = 0;
+  await attemptLoop({ ...base, iid: 43, runId: 'r-43', earlier } as never, async (input) => {
+    seen.push(input.earlier); n += 1;
+    return (n === 1 ? out('infra', { error: 'stalled' }) : out('ok')) as never;
+  }, 0, prep);
+  assert.deepEqual(seen, [earlier, earlier, earlier, earlier]);
 });

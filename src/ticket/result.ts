@@ -17,7 +17,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { artifactFiles, projectConfig, type AgentsConfig } from '../lib/config.js';
-import { CLEAN_VERDICT, FINDING_LINE, parseLedger, type LedgerEntry } from './handoffs.js';
+import { CLEAN_VERDICT, FINDING_LINE, readLedger, type LedgerEntry } from './handoffs.js';
 import type { OrchestratorResult, TicketCase, TicketResult } from './types.js';
 
 export interface ResultFile { mrIid?: number; mrUrl?: string; summary: string; assumptions: string[]; regressions: string[]; openFindings: string[] }
@@ -199,10 +199,6 @@ export function ledgerProblems(entries: LedgerEntry[], openFindings: string[], a
   if (last.agent !== MR_AGENT) problems.push(`the last handoff on record is ${last.agent}, not ${MR_AGENT} — the merge request may not describe the final state`);
   return problems;
 }
-
-const readLedger = (file: string): LedgerEntry[] => {
-  try { return parseLedger(readFileSync(file, 'utf8')); } catch { return []; }
-};
 
 /**
  * A blocked run needs no result file and reports no problem. A finished run
