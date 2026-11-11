@@ -45,8 +45,8 @@ and sessions load `settingSources: ['project']` only.
   deny when they cannot run, and today that is this one. It rewrites every dispatch into a
   blocking call on a named agent; a dispatch that went through without the rewrite would run in
   the background and settle the run on a premature result, with the agents still working. So when
-  the runner cannot start it — the script is missing, it times out, it exits without answering —
-  the dispatch is denied. The guard also denies on its own failure paths: a payload with no tool
+  the runner cannot run it — the script is missing, its process cannot be started, it times
+  out, it exits without answering — the dispatch is denied. The guard also denies on its own failure paths: a payload with no tool
   name, and an error while judging. The denial tells the orchestrator to finish `blocked` so an
   operator sees it.
 - **The dispatch matcher's timeout is 20 s.** The CLI runs its own clock on every matcher,

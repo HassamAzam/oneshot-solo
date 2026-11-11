@@ -200,7 +200,7 @@ the session. A dispatch to it would fail mid-run.
 
 ## Status (2026-11-11)
 
-- **Tests:** `npm test` 425/425; `bash scripts/verify-hooks.sh` 196 hook cases, 0 failed;
+- **Tests:** `npm test` 426/426; `bash scripts/verify-hooks.sh` 196 hook cases, 0 failed;
   `npm run check` clean.
 - **Orchestrator probe:** passed all 15 lines on this desk on 2026-11-11 (CLI 2.1.296), the
   four that exercise the callbacks around a handoff among them. No ticket has run live on
