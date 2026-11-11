@@ -34,6 +34,12 @@
  * and an irreversible action denies when it cannot run, and that belongs in one
  * place rather than being rediscovered by whoever adds the next one.
  *
+ * A deny only counts if the CLI is still waiting for it. The CLI runs its own
+ * clock on every matcher, starts it before this process starts the guard, and
+ * treats a hook it gave up on as one that did not block. So the dispatch
+ * matcher's timeout is longer than the guard runner's kill: the runner gives up
+ * first and its deny arrives while the CLI is still listening.
+ *
  * The in-process callbacks that record and report around a dispatch
  * (HandoffHooks) are not guards and fail open: each is wrapped, logs and
  * answers `{}`. The one that notes a dispatch runs inside the dispatch guard's
@@ -152,6 +158,8 @@ function runGuard(
     });
     child.on('close', (code) => {
       clearTimeout(killer);
+      // Already answered — a guard killed at its timeout closes afterwards, and that is not a second failure.
+      if (settled) return;
       if (!stdout.trim()) {
         // The .cjs contract is exit-0-always, so a non-zero exit means the
         // process died before it reached its own allow().
@@ -285,29 +293,45 @@ function handoffEntries(handoffs: HandoffHooks): Record<string, Entry[]> {
   };
 }
 
+/** The SDK's timeout, in seconds, for a matcher whose guard has the default kill timeout and fails open. */
+const MATCHER_TIMEOUT_S = HOOK_TIMEOUT_MS / 1000;
+/** The same with a margin over the kill timeout, for a guard whose answer must arrive: see the note on FAIL_CLOSED above. */
+const MATCHER_TIMEOUT_WITH_MARGIN_S = MATCHER_TIMEOUT_S + 5;
+
+export interface HooksOptions {
+  /** Overrides config/project.json `hookPack`; `null` means core guards only. */
+  pack?: string | null;
+  /** Adds the in-process callbacks around a dispatch. */
+  handoffs?: HandoffHooks;
+  /** Where `hooks/` with the core guard scripts lives; this repo unless a test says otherwise. */
+  guardRoot?: string;
+  /** The core guards' kill timeout; the default unless a test needs a guard to time out quickly. */
+  guardTimeoutMs?: number;
+}
+
 /**
  * Build the SDK `hooks` option for one session.
  *
  * `env` carries the identity the guards read (ONESHOT_PHASE=ticket,
  * ONESHOT_WRITE_SCOPES, ONESHOT_WORKTREE, ONESHOT_BRANCH, ONESHOT_TICKET_LABELS,
- * …). `opts.pack` overrides config/project.json `hookPack`; `null` means core
- * only. `opts.handoffs` adds the in-process callbacks around a dispatch.
+ * …).
  */
-export function hooksFor(env: Record<string, string>, opts: { pack?: string | null; handoffs?: HandoffHooks } = {}): Record<string, unknown[]> {
+export function hooksFor(env: Record<string, string>, opts: HooksOptions = {}): Record<string, unknown[]> {
   const pack = opts.pack === undefined ? (projectConfig().hookPack ?? null) : opts.pack;
-  const core = (script: string) => async (input: unknown) => runGuard(join(ROOT, 'hooks', script), script, input, env);
+  const guardRoot = opts.guardRoot ?? ROOT;
+  const core = (script: string) => async (input: unknown) => runGuard(join(guardRoot, 'hooks', script), script, input, env, opts.guardTimeoutMs);
   const { handoffs } = opts;
   const dispatchGuard = core('handoff-guard.cjs');
   const out: Record<string, Entry[]> = {
     PreToolUse: [
       // pause-check first and unmatched: the brake has to see every call.
-      { hooks: [core('pause-check.cjs')], timeout: 15 },
-      { matcher: WRITE_TOOLS, hooks: [core('write-scope.cjs')], timeout: 15 },
-      { matcher: WRITE, hooks: [core('churn-guard.cjs')], timeout: 15 },
-      { matcher: BASH, hooks: [core('git-guard.cjs')], timeout: 20 },
-      { matcher: DISPATCH, hooks: [handoffs ? guardedDispatch(dispatchGuard, handoffs) : dispatchGuard], timeout: 15 },
-      { matcher: MR_TOOLS, hooks: [core('mr-gate.cjs')], timeout: 15 },
-      { matcher: READ_OR_BASH, hooks: [core('secret-guard.cjs')], timeout: 15 },
+      { hooks: [core('pause-check.cjs')], timeout: MATCHER_TIMEOUT_S },
+      { matcher: WRITE_TOOLS, hooks: [core('write-scope.cjs')], timeout: MATCHER_TIMEOUT_S },
+      { matcher: WRITE, hooks: [core('churn-guard.cjs')], timeout: MATCHER_TIMEOUT_S },
+      { matcher: BASH, hooks: [core('git-guard.cjs')], timeout: MATCHER_TIMEOUT_WITH_MARGIN_S },
+      { matcher: DISPATCH, hooks: [handoffs ? guardedDispatch(dispatchGuard, handoffs) : dispatchGuard], timeout: MATCHER_TIMEOUT_WITH_MARGIN_S },
+      { matcher: MR_TOOLS, hooks: [core('mr-gate.cjs')], timeout: MATCHER_TIMEOUT_S },
+      { matcher: READ_OR_BASH, hooks: [core('secret-guard.cjs')], timeout: MATCHER_TIMEOUT_S },
     ],
   };
   if (handoffs) {

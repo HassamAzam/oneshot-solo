@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../lib/test-project-env.js';
@@ -149,4 +149,50 @@ test('a dispatch the guard refuses is never on record; one it lets through is', 
     { hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'git: no new commit' } });
   assert.deepEqual(parseLedger(readFileSync(ledgerPath, 'utf8')).map((e) => [e.n, e.agent, e.status, e.report]),
     [[1, 'solo-design', 'completed', 'wrote: /art/412-design.md'], [2, 'backend-agent', 'failed', 'the agent could not be started']]);
+});
+
+type GuardCb = (input: Record<string, unknown>, toolUseId?: string) => Promise<Record<string, Record<string, unknown> | undefined>>;
+const callbackFor = (h: Record<string, unknown[]>, matcher: string): GuardCb =>
+  (h as Record<string, Array<{ matcher?: string; hooks: GuardCb[] }>>).PreToolUse!.find((m) => m.matcher === matcher)!.hooks[0]!;
+const DISPATCH_INPUT = { tool_name: 'Agent', tool_input: { subagent_type: 'solo-design', description: 'd', prompt: 'p' } };
+
+test('the dispatch matcher gives the guard longer than the guard\'s own kill, so its deny always arrives', () => {
+  const timeouts = (h: Record<string, unknown[]>) => Object.fromEntries((h as Record<string, Array<{ matcher?: string; timeout: number }>>).PreToolUse!.map((m) => [m.matcher ?? '*', m.timeout]));
+  const bare = timeouts(hooksFor({ ONESHOT_PHASE: 'ticket' }, { pack: null }));
+  assert.equal(bare['^(Agent|Task)$'], 20);
+  assert.equal(bare['^Bash$'], 20);
+  const handoffs = handoffHooks({ facts: () => '', digest: () => '', cfg: { implement: {}, layers: {}, review: [] }, ledgerPath: '/nonexistent/l.md', tee: () => {},
+    git: { head: () => '', commitsSince: () => [], filesChangedSince: () => 0, changedAgainstBase: () => [] } });
+  assert.equal(timeouts(hooksFor({ ONESHOT_PHASE: 'ticket' }, { pack: null, handoffs }))['^(Agent|Task)$'], 20);
+});
+
+test('a guard whose script is missing: the dispatch guard denies, every other guard allows', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oneshot-no-guards-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket', ONESHOT_ROSTER: 'solo-design' }, { pack: null, guardRoot: root });
+  const denied = await callbackFor(h, '^(Agent|Task)$')(DISPATCH_INPUT, 'tu1');
+  assert.equal(denied.hookSpecificOutput?.hookEventName, 'PreToolUse');
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(String(denied.hookSpecificOutput?.permissionDecisionReason), /handoff-guard\.cjs guard could not run \(the script is missing\), and it fails closed/);
+  assert.deepEqual(await callbackFor(h, '^Bash$')({ tool_name: 'Bash', tool_input: { command: 'git push --force origin dev' } }), {});
+  assert.deepEqual(await callbackFor(h, '^(Write|Edit|NotebookEdit)$')({ tool_name: 'Write', tool_input: { file_path: '/etc/passwd' } }), {});
+});
+
+test('a guard that times out: the dispatch guard denies, a fail-open guard allows, and the refused dispatch is not recorded', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oneshot-slow-guards-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'hooks'));
+  for (const script of ['handoff-guard.cjs', 'git-guard.cjs']) writeFileSync(join(root, 'hooks', script), 'setTimeout(() => {}, 60000);\n');
+  const ledgerPath = join(root, 'ledger.md');
+  const handoffs = handoffHooks({ facts: () => '', digest: () => '', cfg: { implement: {}, layers: {}, review: [] }, ledgerPath, tee: () => {},
+    git: { head: () => '', commitsSince: () => [], filesChangedSince: () => 0, changedAgainstBase: () => [] } });
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket', ONESHOT_ROSTER: 'solo-design' }, { pack: null, handoffs, guardRoot: root, guardTimeoutMs: 300 });
+  const started = Date.now();
+  const denied = await callbackFor(h, '^(Agent|Task)$')(DISPATCH_INPUT, 'tu1');
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(String(denied.hookSpecificOutput?.permissionDecisionReason), /handoff-guard\.cjs guard could not run \(it timed out\), and it fails closed/);
+  assert.ok(Date.now() - started < 10_000, 'the guard was killed at its timeout, not waited for');
+  assert.deepEqual(await callbackFor(h, '^Bash$')({ tool_name: 'Bash', tool_input: { command: 'git push --force origin dev' } }), {});
+  handoffs.flush();
+  assert.equal(existsSync(ledgerPath), false, 'a dispatch refused because the guard could not run never started');
 });
