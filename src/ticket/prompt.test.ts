@@ -145,3 +145,8 @@ test('a handoff is dispatched again unless its report, or for an implement step 
   const p = orchestratorPrompt(ctx);
   assert.ok(p.includes('is dispatched again unless its report — or, for an implement step, its `git:` lines — shows it finished'));
 });
+
+test('a run that stopped on a handoff\'s own line has that handoff dispatched again when the ticket comes back', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('when the earlier run stopped on a handoff\'s own line — a `verdict: not-reproduced`, a `could not:` — that handoff is dispatched again first, because the person who sent the ticket back has answered it'));
+});

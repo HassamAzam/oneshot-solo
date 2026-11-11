@@ -793,7 +793,7 @@ ${rules}
 
 For any other agent in rules 1–3, 5, 7 and 8, a report with a \`could not:\` line for its whole task is retried once with that line added; a second one → finish \`blocked\` with the line pasted.
 
-**A ticket that comes back** starts from a digest of its earlier run, given in your first message, instead of from rule 1: the last handoff in the digest is dispatched again unless its report — or, for an implement step, its \`git:\` lines — shows it finished, then the rules carry on from there; when the earlier run had finished, the run starts again at rule 6. Fix rounds are counted afresh.
+**A ticket that comes back** starts from a digest of its earlier run, given in your first message, instead of from rule 1: the last handoff in the digest is dispatched again unless its report — or, for an implement step, its \`git:\` lines — shows it finished, then the rules carry on from there; when the earlier run stopped on a handoff's own line — a \`verdict: not-reproduced\`, a \`could not:\` — that handoff is dispatched again first, because the person who sent the ticket back has answered it; when the earlier run had finished, the run starts again at rule 6. Fix rounds are counted afresh.
 
 Nothing waits on a human. A question an agent has becomes an \`assumed:\` line (carried by the ledger into the MR) or a \`could not:\` line (the retry rule).
 
