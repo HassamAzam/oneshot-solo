@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * SessionStart: put the test-case traps list in front of the ticket session
- * before it writes a single case.
+ * SubagentStart: put the test-case traps list in front of the agent that writes
+ * the cases before it writes a single one.
  *
  * WHY A HOOK AND NOT A PROMPT LINE. `erp-ticket-test-plan` already says to read
  * `refs/traps.md`, and an instruction to read a file is a request, not a
@@ -17,10 +17,10 @@
  * Read after twenty cases are drafted, that list is a rewrite. Read before the
  * first one, it is just how the cases come out.
  *
- * SCOPE. Every ticket session. There used to be a `testcases` phase gate here;
- * Solo runs one session per ticket (ONESHOT_PHASE is always `ticket`), and that
- * session writes the cases itself, so the gate would only ever have silenced
- * the brief.
+ * SCOPE. Fires when the `solo-cases` agent starts, and only for it: the
+ * orchestrator never writes a case, so a brief at SessionStart would sit in the
+ * one context that cannot use it. The pack manifest names the agent and the
+ * runner stays silent for any other.
  *
  * FAILS OPEN, loudly. A missing or unreadable traps file must never wedge the
  * phase — the prompt still carries the method, and a list authored without the
@@ -34,6 +34,8 @@ const path = require('node:path');
 const C = require(path.join(__dirname, '..', '..', '_common.cjs'));
 
 C.bailIfNotOneshot();
+
+const input = C.readInput();
 
 const SKILL = 'erp-ticket-test-plan';
 
@@ -75,11 +77,6 @@ function trapsPath() {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-function inject(context) {
-  C.emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } });
-  process.exit(0);
-}
-
 const file = trapsPath();
 let traps = '';
 try {
@@ -98,16 +95,17 @@ const oversized = Buffer.byteLength(traps, 'utf8') > MAX_INLINE_BYTES;
 C.event('traps_brief_injected', { file, bytes: Buffer.byteLength(traps, 'utf8'), oversized });
 
 if (oversized) {
-  inject(
+  C.inject(
     `## Traps — read this before you write any case\n\n` +
     `\`${file}\` has outgrown an inline brief. READ IT NOW, before drafting, not after. ` +
     'Every entry in it is a revision request QA has already had to make on a real ticket: ' +
     'a case that failed on a correct build, passed on an unchanged one, or was never written. ' +
     'Walking it first is the difference between a list approved in one round and one that costs three.',
+    input,
   );
 }
 
-inject(
+C.inject(
   `## Traps — what QA has already had to send back\n\n` +
   'This is the curated list of test-case mistakes made on earlier tickets in this codebase, ' +
   'injected so you have it before you draft rather than after. It is not optional background: ' +
@@ -121,4 +119,5 @@ inject(
   `Say in your output which traps you applied and which you considered and ruled out.\n\n` +
   `Source of truth, if you need to re-read it: \`${file}\`\n\n` +
   `---\n\n${traps}`,
+  input,
 );

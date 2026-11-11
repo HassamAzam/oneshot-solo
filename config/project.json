@@ -1,11 +1,21 @@
 {
-  "_comment": "Everything Solo knows about the project that GITLAB_REPO_URL does not say. Labels must exist on the project; doctor checks. `merge.mode` auto = merge when the gate passes (Loop is the consent); manual = stop at In Review.",
+  "_comment": "Everything Solo knows about the project that GITLAB_REPO_URL does not say. Labels must exist on the project; doctor checks. `merge.mode` auto = merge when the gate passes (Loop is the consent); manual = stop at In Review, with the ticket note saying what auto would have done. It is manual until a first run has been read against the checklist in HANDOFF.md.",
   "labels": { "entry": "Loop", "exit": "Merged", "inReview": "In Review", "blocked": "Needs Human" },
   "preserveLabels": ["AI", "Agentic", "Minor", "Major", "No QA", "Design"],
   "branches": { "base": "dev", "protected": ["dev", "stage", "master", "main"], "prefix": "oneshot" },
-  "merge": { "mode": "auto" },
+  "merge": { "mode": "manual" },
   "bugReproduction": true,
   "hookPack": "erp",
+  "agents": {
+    "implement": { "backend": "backend-agent", "frontend": "frontend-agent" },
+    "layers":    { "backend": ["apps/**", "common/**", "hrdb/**"], "frontend": ["frontend/**"] },
+    "review": [
+      { "agent": "backend-reviewer-agent",       "paths": ["apps/**", "common/**", "hrdb/**"] },
+      { "agent": "frontend-reviewer-agent",      "paths": ["frontend/src/**"] },
+      { "agent": "accessibility-reviewer-agent", "paths": ["frontend/src/components/**"] },
+      { "agent": "spec-conformance-agent",       "paths": ["**"] }
+    ]
+  },
   "seed": {
     "links": ["venv", "node_modules", "staticfiles"],
     "copies": ["hrdb/local_settings.py", "frontend/src/constants/config.js"]

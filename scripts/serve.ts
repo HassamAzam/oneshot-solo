@@ -140,6 +140,8 @@ export function index(params: URLSearchParams = new URLSearchParams()): string {
       <td class="num">${esc(fmtDuration(r.durationMs))}</td>
       <td class="num">${r.attempts}</td>
       <td class="num">${r.turns}</td>
+      <td class="num">${r.handoffs}</td>
+      <td class="num">${r.orchestratorShare === null ? '—' : `${Math.round(r.orchestratorShare * 100)}%`}</td>
       <td class="num">${esc(fmtTokens(r.tokens))}</td>
       <td class="mr">${mrCell(r)}</td>
       <td class="dim">${esc(AGE(r.createdAt))}</td>
@@ -195,7 +197,7 @@ ${waiting.length ? `<div class="queue"><b>queued</b>${conductor.live ? '' : ' �
   <ul>${waiting.map((q) => `<li>#${q.iid} · queued ${esc(AGE(q.requestedAt))} · from ${esc(q.by)}</li>`).join('')}</ul>
 </div>` : ''}
 ${list.length ? `<table>
-  <tr><th>#</th><th>Title</th><th>Status</th><th>Duration</th><th>Attempts</th><th>Turns</th><th>Tokens (est.)</th><th>MR</th><th>When</th></tr>
+  <tr><th>#</th><th>Title</th><th>Status</th><th>Duration</th><th>Attempts</th><th>Turns</th><th>Handoffs</th><th>Orch. share</th><th>Tokens (est.)</th><th>MR</th><th>When</th></tr>
   ${list.map(row).join('')}
 </table>` : '<p class="empty">No runs yet. Type a ticket number above and press Run, or label a ticket <code>Loop</code>.</p>'}`;
 }

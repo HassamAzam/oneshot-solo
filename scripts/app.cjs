@@ -101,7 +101,7 @@ const list = (k, d) => cfg(k, d).split(',').map((s) => s.trim()).filter(Boolean)
  * disagrees with it, `ensure` and `warm` refuse with E_CONFIG. So they do when WORK_REPO
  * or the seed is provably a clone of another project (checkoutError): they fetch MR refs
  * in the seed and cut worktrees from it, and this script runs standalone — from the
- * ship-ticket skill, from `npm run app` — where no boot preflight has looked.
+ * local-browser-verify skill, from `npm run app` — where no boot preflight has looked.
  *
  * ONESHOT_SKIP_REPO_CHECK downgrades the legacy-selector and origin refusals to a logged
  * warning through repourl.cjs relaxRepoChecks(), the same function boot and doctor use, so

@@ -1,5 +1,11 @@
 /**
- * The one session: a single Agent SDK `query()` that ships the ticket.
+ * The orchestrator session: one Agent SDK `query()` per attempt whose main
+ * thread is `solo-orchestrator`. It holds one tool for the work — the agent
+ * dispatch, allowlisted to the roster — and hands each stage to an agent that
+ * reads its inputs from disk and writes its outputs there. Conductor code runs
+ * around every handoff (handoffs.ts, through hooks.ts), and the run's
+ * TicketResult is assembled by code from the files the agents wrote
+ * (result.ts); the orchestrator itself only says whether it finished.
  *
  * Lifted from oneshot's `runPhase` (src/conductor/phase.ts at 49899db) and
  * trimmed to one phase. What stays is the machinery that keeps an unattended
@@ -12,17 +18,17 @@
  *
  * Structured output is enforced by the SDK (`outputFormat: json_schema`), not
  * requested in a prompt: the session physically cannot end with prose where
- * the conductor expects `TicketResult`.
+ * the conductor expects the orchestrator's outcome.
  *
  * This module records nothing in run.json — run.ts calls recordPhase with what
  * this returns.
  */
 import { query, type McpStdioServerConfig, type Options, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  BASE_ENV, DRY_RUN, ROOT, artifactDir, envOr, gitlabRepo, projectSessionEnv, repoIdentity,
-  sessionCaps, sessionModel, superpowersPath,
+  BASE_ENV, DRY_RUN, ROOT, artifactDir, artifactFiles, envOr, gitlabRepo, projectConfig, projectSessionEnv, repoIdentity,
+  sessionCaps, sessionModel,
 } from '../lib/config.js';
 import { phaseEnv } from '../lib/ids.js';
 import { transcriptPath } from '../lib/journal.js';
@@ -31,9 +37,15 @@ import { accountActionRequired } from '../lib/accountgate.js';
 import { resolveToken } from '../lib/token.js';
 import { log } from '../lib/log.js';
 import type { Ticket } from '../lib/ticket.js';
-import { DENIED_TOOLS, RESULT_SCHEMA, SERVER_DENIED_TOOLS_REGEX, parseTicketResult, type TicketResult } from './types.js';
+import {
+  DENIED_TOOLS, ORCHESTRATOR_SCHEMA, SERVER_DENIED_TOOLS_REGEX, parseOrchestratorResult,
+  type OrchestratorResult, type TicketResult,
+} from './types.js';
 import { hooksFor } from './hooks.js';
-import { systemAppend, ticketPrompt, type PromptContext } from './prompt.js';
+import { gitFacts, handoffHooks, runDigest, type EarlierRun, type HandoffHooks } from './handoffs.js';
+import { agentFacts, firstMessage, orchestratorPrompt, stageAgents, type PromptContext } from './prompt.js';
+import { assembleResult } from './result.js';
+import { ORCHESTRATOR, orchestratorTools, roster } from './roster.js';
 
 export interface SessionInput {
   iid: number; runId: string; lap: number; ticket: Ticket; worktree: string; branch: string; port: number;
@@ -42,6 +54,10 @@ export interface SessionInput {
   /** The project's numeric id, when the conductor could ask GitLab for it (resolvedProjectId). */
   projectId?: number;
   previousAttempt: boolean;
+  /** The digest of the ledger as it stood when this attempt started: what the first message carries. */
+  digest?: string;
+  /** The run this one carries on from, when the ticket came back; every digest of this run marks where it ended. */
+  earlier?: EarlierRun;
   /**
    * External cancellation, kept from runPhase. An abort through it is the
    * conductor withdrawing the session, which reports `aborted` — never a
@@ -52,18 +68,22 @@ export interface SessionInput {
 
 export interface SessionOutput {
   status: 'ok' | 'failed' | 'infra' | 'parked' | 'aborted';
+  /** Assembled by code from the agents' files once the orchestrator has given its outcome. */
   result: TicketResult | null; resultSubtype?: string; error?: string;
+  /** The orchestrator's own structured output: only whether the run finished. */
+  orchestrator: OrchestratorResult | null;
+  /** What assembling the result could not read; any entry holds the merge. */
+  resultProblems: string[];
   turns: number; sessionId?: string; durationMs?: number; apiDurationMs?: number; costUsd?: number; modelUsage?: Record<string, unknown>;
   sawActivity: number; stderrTail: string;
 }
 
-/** What runSession hands queryOptions: the session env and the abort/stderr plumbing. */
+/** What runSession hands queryOptions: the session env, the abort/stderr plumbing and the conductor's handoff callbacks. */
 export interface SessionIO {
   env: Record<string, string>;
   abortController: AbortController;
   stderr: (data: string) => void;
-  /** Appended to the system prompt; defaults to the ONESHOT_SUPERPOWERS_INJECT intro. */
-  superpowersIntro?: string;
+  handoffs?: HandoffHooks;
 }
 
 /** The error text of a session that settled `success` without the structured output its schema asked for. */
@@ -114,28 +134,6 @@ const IDLE_CHECK_MS = 30_000;
 const STDERR_KEEP = 8_000;
 
 /**
- * The superpowers intro, read once at load, for when the plugin's own
- * SessionStart hook does not fire under the SDK (doctor's probe says so).
- * ONESHOT_SUPERPOWERS_INJECT=1 appends it to the system prompt instead, wrapped
- * exactly as the plugin's hooks/session-start wraps it.
- */
-const SUPERPOWERS_INTRO: string | undefined = (() => {
-  if (envOr('ONESHOT_SUPERPOWERS_INJECT') !== '1') return undefined;
-  const sp = superpowersPath();
-  if (!sp) return undefined;
-  try {
-    const text = readFileSync(join(sp, 'skills', 'using-superpowers', 'SKILL.md'), 'utf8').replace(/\n+$/, '');
-    return '<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n'
-      + "**Below is the full content of your 'superpowers:using-superpowers' skill - your introduction to using skills. "
-      + "For all other skills, use the 'Skill' tool:**\n\n"
-      + `${text}\n</EXTREMELY_IMPORTANT>`;
-  } catch (err) {
-    log.warn('ONESHOT_SUPERPOWERS_INJECT is set but using-superpowers/SKILL.md is unreadable', { error: (err as Error).message });
-    return undefined;
-  }
-})();
-
-/**
  * The session's environment: the BASE_ENV allowlist, the project as the
  * conductor resolved it, and the identity every guard hook reads.
  * ONESHOT_PHASE is the constant 'ticket' — hooks/_common.cjs exits 0 without
@@ -162,6 +160,8 @@ export function sessionEnv(input: SessionInput): Record<string, string> {
     // their run files land in state/runs/adhoc instead of this run's directory.
     ONESHOT_IID: String(input.iid),
     ONESHOT_TICKET_LABELS: input.ticket.labels.join(','),
+    // handoff-guard denies a dispatch to any agent not named here.
+    ONESHOT_ROSTER: roster(projectConfig().agents).join(','),
     ...(repoIdentity().repo ? { ONESHOT_PROJECT_PATH: repoIdentity().repo!.project } : {}),
     ...(input.projectId ? { ONESHOT_PROJECT_ID: String(input.projectId) } : {}),
     // Playwright lives in THIS repo's node_modules; the worktree's resolves
@@ -237,25 +237,51 @@ function promptContext(input: SessionInput): PromptContext {
 
 /** The `query()` options for one attempt. Exported so doctor's probe spawns exactly what a run spawns. */
 export function queryOptions(input: SessionInput, io: SessionIO): Options {
-  const sp = superpowersPath();
+  const c = promptContext(input);
   return {
+    // The main thread runs as the orchestrator agent. Its `tools` are the whole
+    // boundary: it cannot read, write, run a shell or reach GitLab, because it
+    // does not have those tools — the agents it dispatches keep their own.
+    // StructuredOutput is named there because a restricted main thread cannot
+    // emit the schema's output without it.
+    agent: ORCHESTRATOR,
+    agents: {
+      [ORCHESTRATOR]: {
+        description: 'Runs one ticket by handing each stage to its agent and passing paths and reports between them.',
+        prompt: orchestratorPrompt(c),
+        tools: orchestratorTools(projectConfig().agents),
+        model: sessionModel(),
+        // It routes by rule; the thinking is the agents'.
+        effort: 'low',
+      },
+      ...stageAgents(c),
+    },
     model: sessionModel(),
     maxTurns: sessionCaps().maxTurns,
     cwd: input.worktree,
-    systemPrompt: { type: 'preset', preset: 'claude_code', append: systemAppend(promptContext(input), io.superpowersIntro ?? SUPERPOWERS_INTRO) },
+    // No systemPrompt: with `agent` set, the agent's prompt is the whole system
+    // prompt and the claude_code preset is not added — the orchestrator starts
+    // from a few thousand tokens instead of tens of thousands.
     // 'project' ONLY: CLAUDE.md and the composed .claude in the worktree. 'user'
     // drags in the operator's personal config, and a `npx ccusage` statusLine
     // there once wedged every session before its first turn.
     settingSources: ['project'],
-    plugins: sp ? [{ type: 'local', path: sp }] : [],
-    hooks: hooksFor(io.env) as Options['hooks'],
+    // No plugin: a loaded superpowers plugin injects its intro into the
+    // orchestrator on every turn. The agents that need one of its skills get it
+    // preloaded through their own definition instead.
+    plugins: [],
+    skills: [],
+    // Without it a logged-in CLI loads the operator's claude.ai connectors into
+    // every session; only the GitLab server below belongs here.
+    strictMcpConfig: true,
+    hooks: hooksFor(io.env, { handoffs: io.handoffs }) as Options['hooks'],
     mcpServers: sessionMcpServers(input.iid, input.projectId),
     disallowedTools: DENIED_TOOLS,
     permissionMode: 'bypassPermissions',
     // Required alongside bypassPermissions. The hook layer, not the permission
     // prompt, is the gate here.
     allowDangerouslySkipPermissions: true,
-    outputFormat: { type: 'json_schema', schema: RESULT_SCHEMA },
+    outputFormat: { type: 'json_schema', schema: ORCHESTRATOR_SCHEMA },
     env: io.env,
     abortController: io.abortController,
     stderr: io.stderr,
@@ -292,8 +318,18 @@ export interface FrameFold {
   out: SessionOutput;
   /** The first result frame settles the attempt; any later one is ignored. */
   settled: boolean;
-  /** Assistant frames so far: `num_turns` arrives only in the result frame. */
+  /**
+   * The orchestrator's own turns so far — distinct main-thread message ids;
+   * `num_turns` arrives only in the result frame. The CLI splits one message
+   * into a frame per content block, and an agent's frames are its own turns.
+   */
   turns: number;
+  /** Main-thread message ids already counted. */
+  seenMessages: Set<string>;
+  /** Handoffs in flight, task id → agent, from `task_started` until their `task_notification`. */
+  handoffsRunning: Map<string, string>;
+  /** One entry per handoff that has ended, in the order they ended. */
+  ended: Array<{ agent: string; status: string; durationMs: number; toolUses: number }>;
   /**
    * Text that may name a subscription limit: the CLI's error-tagged frames and
    * a result frame's `errors[]` (runSession adds a thrown error). Never model
@@ -307,8 +343,8 @@ export interface FrameFold {
 
 export function newFrameFold(): FrameFold {
   return {
-    out: { status: 'failed', result: null, turns: 0, sawActivity: 0, stderrTail: '' },
-    settled: false, turns: 0, limitSignals: [], rateLimited: false,
+    out: { status: 'failed', result: null, orchestrator: null, resultProblems: [], turns: 0, sawActivity: 0, stderrTail: '' },
+    settled: false, turns: 0, seenMessages: new Set(), handoffsRunning: new Map(), ended: [], limitSignals: [], rateLimited: false,
   };
 }
 
@@ -328,7 +364,12 @@ export function foldFrame(f: FrameFold, msg: SDKMessage, iid = 0): 'continue' | 
   if (!f.out.sessionId && typeof sid === 'string' && sid) f.out.sessionId = sid;
 
   if (msg.type === 'assistant') {
-    f.turns += 1;
+    const agentId = (msg as { agent_id?: unknown }).agent_id;
+    if (!msg.parent_tool_use_id && !agentId) {
+      const id = (msg.message as { id?: unknown } | undefined)?.id;
+      if (typeof id !== 'string' || !id) f.turns += 1;
+      else if (!f.seenMessages.has(id)) { f.seenMessages.add(id); f.turns += 1; }
+    }
     // A subscription cap arrives as synthetic assistant frames the CLI tags
     // `error: "rate_limit"` ("You've hit your limit · resets 4:30pm"). Read as
     // ordinary turns they burn the whole maxTurns cap before settling as
@@ -346,6 +387,21 @@ export function foldFrame(f: FrameFold, msg: SDKMessage, iid = 0): 'continue' | 
         f.out.error = `rate_limit: ${texts.slice(0, 200) || errTag}`;
         return 'stop';
       }
+    }
+    return 'continue';
+  }
+
+  if (msg.type === 'system' && msg.subtype === 'task_started') {
+    // Only an agent is a handoff; a backgrounded shell is a task too.
+    if (msg.task_type === 'local_agent') f.handoffsRunning.set(msg.task_id, msg.subagent_type ?? 'unknown');
+    return 'continue';
+  }
+
+  if (msg.type === 'system' && msg.subtype === 'task_notification') {
+    const agent = f.handoffsRunning.get(msg.task_id);
+    if (agent !== undefined) {
+      f.handoffsRunning.delete(msg.task_id);
+      f.ended.push({ agent, status: msg.status, durationMs: msg.usage?.duration_ms ?? 0, toolUses: msg.usage?.tool_uses ?? 0 });
     }
     return 'continue';
   }
@@ -372,8 +428,8 @@ export function foldFrame(f: FrameFold, msg: SDKMessage, iid = 0): 'continue' | 
     if (msg.subtype === 'success') {
       // A success without its structured output is a failed session, but its
       // prose is the model's, so it is not a quota signal.
-      f.out.result = parseTicketResult(msg.structured_output);
-      if (!f.out.result) f.out.error = NO_STRUCTURED_OUTPUT;
+      f.out.orchestrator = parseOrchestratorResult(msg.structured_output);
+      if (!f.out.orchestrator) f.out.error = NO_STRUCTURED_OUTPUT;
     } else {
       f.out.error = `${msg.subtype}: ${(msg.errors ?? []).join('; ').slice(0, 300)}`;
       f.limitSignals.push(...(msg.errors ?? []));
@@ -387,12 +443,48 @@ export function shouldPark(f: FrameFold): boolean {
   return f.rateLimited || looksLikeUsageLimit(f.limitSignals.join('\n'));
 }
 
-export async function runSession(input: SessionInput): Promise<SessionOutput> {
+/** One attempt, on the installed CLI. */
+export function runSession(input: SessionInput): Promise<SessionOutput> {
+  return runSessionWith(query, input);
+}
+
+/**
+ * One attempt, with the function that starts the session passed in. `start` is
+ * required and comes first so that nothing can reach a real session by leaving
+ * an argument out: a test hands in a scripted stream, and only runSession hands
+ * in the SDK's own `query`.
+ */
+export async function runSessionWith(start: typeof query, input: SessionInput): Promise<SessionOutput> {
   const { iid, lap } = input;
   const caps = sessionCaps();
-  const tee = transcriptPath(iid, lap);
-  mkdirSync(dirname(tee), { recursive: true });
+  const transcript = transcriptPath(iid, lap);
+  mkdirSync(dirname(transcript), { recursive: true });
+  const tee = (frame: Record<string, unknown>): void => {
+    appendFileSync(transcript, `${JSON.stringify({ ts: Date.now(), ...frame })}\n`);
+  };
   const env = sessionEnv(input);
+  const c = promptContext(input);
+  const ledgerPath = artifactFiles(artifactDir(iid), iid).ledger;
+  // Every agent is told the ledger's path when it starts, and an agent pointed
+  // at a file that is not there may refuse its task. So the file is there from
+  // the first dispatch on — empty on a fresh run, and left as it is when an
+  // earlier attempt or an earlier run already wrote to it.
+  try {
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    appendFileSync(ledgerPath, '');
+  } catch (err) {
+    log.warn(`ticket #${iid}: could not create the handoff ledger`, { error: (err as Error)?.message ?? String(err) });
+  }
+  const handoffs = handoffHooks({
+    facts: (agentType) => agentFacts(c, agentType),
+    // Rendered when it is asked for: after a compaction the session needs the
+    // handoffs it has made in this attempt, which no digest from before it holds.
+    digest: () => runDigest({ artifactsDir: artifactDir(iid), iid, worktree: input.worktree, base: projectConfig().branches.base, earlier: input.earlier }),
+    cfg: projectConfig().agents,
+    git: gitFacts(input.worktree, projectConfig().branches.base),
+    ledgerPath,
+    tee,
+  });
 
   // Two ways a session ends early, and they are not the same failure: the
   // timer is the session overrunning its own budget; the caller's signal is the
@@ -434,15 +526,17 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
   const startedAt = Date.now();
   let lastProgressAt = startedAt;
   let thrown: string | undefined;
+  let loggedHandoffs = 0;
 
   try {
-    const q = query({
-      prompt: ticketPrompt(input.ticket, promptContext(input)),
+    const q = start({
+      prompt: firstMessage(c, input.digest ?? ''),
       options: queryOptions(input, {
         env,
         abortController: ac,
+        handoffs,
         stderr: (text: string) => {
-          try { appendFileSync(tee, `${JSON.stringify({ ts: Date.now(), type: 'cli-stderr', text })}\n`); } catch { /* best effort */ }
+          try { tee({ type: 'cli-stderr', text }); } catch { /* best effort */ }
           if (stderrHead.length < STDERR_KEEP) stderrHead += text;
           stderrTail = (stderrTail + text).slice(-STDERR_KEEP);
         },
@@ -460,17 +554,23 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
       const msg = step.value;
       lastFrameAt = Date.now();
       try {
-        appendFileSync(tee, `${JSON.stringify({ ts: Date.now(), ...msg })}\n`);
+        tee(msg as unknown as Record<string, unknown>);
       } catch { /* the tee is best-effort; never fail a session over logging */ }
 
-      if (foldFrame(fold, msg, iid) === 'stop') {
+      const verdict = foldFrame(fold, msg, iid);
+      for (; loggedHandoffs < fold.ended.length; loggedHandoffs += 1) {
+        const h = fold.ended[loggedHandoffs]!;
+        log.info(`ticket #${iid} handoff ${h.agent} ${h.status} time=${Math.round(h.durationMs / 1000)}s tool_uses=${h.toolUses}`);
+      }
+      if (verdict === 'stop') {
         ac.abort();
         armForce();
         break;
       }
 
-      // Heartbeat. `turns` arrives only in the result frame, so counting
-      // assistant frames is the only turn number available while it matters.
+      // Heartbeat. `turns` arrives only in the result frame, so the fold's
+      // count of the orchestrator's own messages is the only turn number
+      // available while it matters.
       if (Date.now() - lastProgressAt >= PROGRESS_EVERY_MS) {
         lastProgressAt = Date.now();
         const mins = Math.round((Date.now() - startedAt) / 60_000);
@@ -485,6 +585,10 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
     if (forceTimer) clearTimeout(forceTimer);
     input.signal?.removeEventListener('abort', cancel);
   }
+
+  // Whatever ended the stream, a dispatch that never came back goes on record
+  // now: the next session, and the checks on a finished run, read the ledger.
+  handoffs.flush();
 
   // Why the attempt ended, read off the flags rather than off the catch alone:
   // an aborted stream may end quietly instead of throwing.
@@ -516,6 +620,12 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
   } else if (thrown) {
     out.error = thrown;
     limitSignals.push(thrown);
+  }
+
+  if (out.orchestrator) {
+    const assembled = assembleResult(artifactDir(iid), iid, out.orchestrator);
+    out.result = assembled.result;
+    out.resultProblems = assembled.problems;
   }
 
   out.stderrTail = stderrTail;

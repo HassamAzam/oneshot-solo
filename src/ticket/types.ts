@@ -1,50 +1,46 @@
 /**
- * The session's one structured result, and the tools it may never call.
+ * What a run produces — the orchestrator's outcome and the TicketResult the
+ * conductor assembles from the agents' files — and the tools the session may
+ * never call.
  */
 
 export interface TicketCase { id: string; title: string; verdict: 'pass' | 'fail' | 'blocked' | 'skipped'; note?: string }
 export interface TicketResult {
   summary: string; blocked?: string | null; branch?: string; mrIid?: number; mrUrl?: string;
-  cases?: TicketCase[]; assumptions?: string[]; regressions?: string[];
+  cases?: TicketCase[]; assumptions?: string[]; regressions?: string[]; openFindings?: string[];
 }
 
-/** `blocked` is deliberately NOT required: a required field the model must emit as null is how a stray close-tag once ended up in it (oneshot schemas.ts). */
-export const RESULT_SCHEMA: Record<string, unknown> = {
+/** What the orchestrator session returns: only whether the run finished. Everything else is read from the files the agents wrote. */
+export interface OrchestratorResult { outcome: 'finished' | 'blocked'; reason?: string }
+
+export const ORCHESTRATOR_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary'],
+  required: ['outcome'],
   properties: {
-    summary: { type: 'string', description: 'What was built and verified, 3-8 sentences, for the ticket note.' },
-    blocked: { type: ['string', 'null'], description: 'Only for a ticket that cannot be built as written: say what is missing and what would unblock it. Omit or null otherwise.' },
-    branch: { type: 'string' },
-    mrIid: { type: 'integer' },
-    mrUrl: { type: 'string' },
-    cases: { type: 'array', items: { type: 'object', required: ['id', 'title', 'verdict'], additionalProperties: false, properties: {
-      id: { type: 'string' }, title: { type: 'string' }, verdict: { type: 'string', enum: ['pass', 'fail', 'blocked', 'skipped'] }, note: { type: 'string' } } } },
-    assumptions: { type: 'array', items: { type: 'string' } },
-    regressions: { type: 'array', items: { type: 'string' }, description: 'Failures NOT caused by this change, each also listed in the MR description.' },
+    outcome: { type: 'string', enum: ['finished', 'blocked'] },
+    reason: { type: 'string', description: "Required when blocked: the agent's own line, pasted, and what would unblock it." },
   },
 };
 
-const VERDICTS = new Set(['pass', 'fail', 'blocked', 'skipped']);
-export function parseTicketResult(raw: unknown): TicketResult | null {
+/** The reason a blocked outcome carries when the orchestrator gave none. */
+export const BLOCKED_WITHOUT_REASON = 'blocked with no reason given';
+
+/**
+ * The orchestrator's outcome, or null when what it returned is neither.
+ *
+ * A blocked outcome is blocked whatever came with it: without a readable
+ * reason it carries a stock one. Read as nothing, it would leave the run with
+ * no outcome at all, and a run with no outcome and an open merge request is
+ * classified as done.
+ */
+export function parseOrchestratorResult(raw: unknown): OrchestratorResult | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
-  if (typeof o.summary !== 'string') return null;
-  const r: TicketResult = { summary: o.summary };
-  if (typeof o.blocked === 'string' || o.blocked === null) r.blocked = o.blocked as string | null;
-  if (typeof o.branch === 'string') r.branch = o.branch;
-  if (Number.isInteger(o.mrIid)) r.mrIid = o.mrIid as number;
-  if (typeof o.mrUrl === 'string') r.mrUrl = o.mrUrl;
-  if (Array.isArray(o.cases)) {
-    r.cases = (o.cases as Array<Record<string, unknown>>)
-      .filter((c) => c && typeof c.id === 'string' && typeof c.title === 'string' && VERDICTS.has(String(c.verdict)))
-      .map((c) => ({ id: c.id as string, title: c.title as string, verdict: c.verdict as TicketCase['verdict'], ...(typeof c.note === 'string' ? { note: c.note } : {}) }));
-  }
-  const strs = (v: unknown) => Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : undefined;
-  const a = strs(o.assumptions); if (a) r.assumptions = a;
-  const g = strs(o.regressions); if (g) r.regressions = g;
-  return r;
+  const reason = typeof o.reason === 'string' && o.reason.trim() ? o.reason : undefined;
+  if (o.outcome === 'finished') return reason ? { outcome: 'finished', reason } : { outcome: 'finished' };
+  if (o.outcome === 'blocked') return { outcome: 'blocked', reason: reason ?? BLOCKED_WITHOUT_REASON };
+  return null;
 }
 
 export function isBlocked(r: TicketResult | null): string | null {

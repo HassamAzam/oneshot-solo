@@ -63,3 +63,32 @@ export function skillsInvoked(jsonl: string): string[] {
   }
   return out;
 }
+
+const HANDBACK_MARKER = '[Subagent hand-back]';
+const HANDBACK_REPORT_INTRO = 'The report follows:\n';
+const HANDBACK_INDENT = '  ';
+
+/**
+ * An agent's own report, with the wrapper the CLI puts around it taken off.
+ *
+ * What a dispatch returns to the orchestrating session is the report behind a
+ * preamble, indented two spaces, and followed by an `agentId:` line and a usage
+ * trailer. Routing lines are matched at the start of a line, so the indent
+ * would hide every one of them, and the trailer is the CLI's bookkeeping, not
+ * the agent's words. When the preamble is reworded and the line introducing
+ * the report is missing, only its first line is dropped. Text that does not start with the marker is not wrapped
+ * and is returned as written, apart from trailing whitespace.
+ */
+export function stripHandback(text: string): string {
+  if (!text.startsWith(HANDBACK_MARKER)) return text.trimEnd();
+  const introAt = text.indexOf(HANDBACK_REPORT_INTRO);
+  const firstLineEnd = text.indexOf('\n');
+  const body = introAt !== -1 ? text.slice(introAt + HANDBACK_REPORT_INTRO.length) : firstLineEnd === -1 ? '' : text.slice(firstLineEnd + 1);
+  const lines = body.split('\n');
+  const trailerAt = lines.findLastIndex((line) => line.startsWith('agentId: '));
+  const report = trailerAt === -1 ? lines : lines.slice(0, trailerAt);
+  return report
+    .map((line) => (line.startsWith(HANDBACK_INDENT) ? line.slice(HANDBACK_INDENT.length) : line))
+    .join('\n')
+    .trimEnd();
+}

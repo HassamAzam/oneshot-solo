@@ -8,14 +8,30 @@
  * MAX_INFRA_ATTEMPTS times per invocation, and only an infra death (the
  * machinery, not the work) earns another attempt — resumed from the dead
  * attempt's session when it left an id.
+ *
+ * The orchestrator never sees the ticket; its agents read it from the run's
+ * artifacts dir, so the ticket file is rewritten before every attempt. Every
+ * attempt also starts from a digest of the handoff ledger — what was dispatched,
+ * what came back, what is on disk and on the branch — so an infra retry, or a
+ * session with nothing to resume, knows what already happened. A ticket that
+ * comes back after an earlier run stopped (blocked, or done with its MR still
+ * open) re-attaches that run's branch; its archived artifacts are copied into
+ * the new run so it carries on rather than starting over. A merged ticket is
+ * not a comeback: it gets a fresh branch and nothing is carried.
  */
-import { existsSync } from 'node:fs';
-import { basename } from 'node:path';
-import { PROJECT_TARGET, appPort, projectConfig, sessionModel } from '../lib/config.js';
+import {
+  cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { basename, join } from 'node:path';
+import {
+  PROJECT_TARGET, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
+} from '../lib/config.js';
 import { getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
 import {
-  archiveRun, ensureRunDirs, pidAlive, readJournal, recordPhase, updateJournal, writeJournal, type RunJournal,
+  archiveRun, ensureRunDirs, pidAlive, readJournal, recordPhase, transcriptPath, updateJournal, writeJournal,
+  type HandoffRecord, type OrchestratorUsage, type RunJournal, type TokenCount,
 } from '../lib/journal.js';
+import { attemptTelemetry, fmtDuration, fmtTokens } from '../lib/telemetry.js';
 import { deleteLocalBranch, detachTrackedClaude, leaseWorktree, reapWorktree, type Lease } from '../lib/worktrees.js';
 import { assertComposed, ensureClaudeDir } from '../lib/claudedir.js';
 import { startRunApp } from '../lib/appserver.js';
@@ -23,6 +39,8 @@ import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
+import { readLedger, runDigest, type DigestSource, type EarlierRun } from './handoffs.js';
+import { ticketFileText } from './prompt.js';
 import { classify, type Outcome } from './outcome.js';
 import { finish } from './finish.js';
 
@@ -40,8 +58,57 @@ const LOOKUP_FAILED = 'could not look up the merge request';
 const LOOKUP_RETRIES = 3;
 const LOOKUP_RETRY_MS = 20_000;
 
-/** Everything an attempt needs except which attempt it is. */
-export type AttemptContext = Omit<SessionInput, 'lap' | 'previousAttempt'>;
+/**
+ * Everything an attempt needs except which attempt it is and its digest, which
+ * is rebuilt per attempt.
+ */
+export type AttemptContext = Omit<SessionInput, 'lap' | 'previousAttempt' | 'digest'>;
+
+/** What happens around each attempt: the ticket on disk and the digest before it, the telemetry after. */
+export interface AttemptPrep {
+  writeTicket(ctx: AttemptContext): void;
+  digest(ctx: AttemptContext): string;
+  telemetry(iid: number, lap: number): { orchestrator: OrchestratorUsage; handoffs: HandoffRecord[] };
+}
+
+const digestSource = (ctx: AttemptContext): DigestSource =>
+  ({ artifactsDir: artifactDir(ctx.iid), iid: ctx.iid, worktree: ctx.worktree, base: projectConfig().branches.base, earlier: ctx.earlier });
+
+const REAL_PREP: AttemptPrep = {
+  writeTicket: (ctx) => {
+    const dir = artifactDir(ctx.iid);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(artifactFiles(dir, ctx.iid).ticket, ticketFileText(ctx.ticket));
+  },
+  digest: (ctx) => runDigest(digestSource(ctx)),
+  telemetry: (iid, lap) => attemptTelemetry(transcriptPath(iid, lap)),
+};
+
+const zeroTokens = (): TokenCount => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+
+/** Preparing or measuring an attempt never fails it: a step that throws is a warning and its empty answer. */
+function safely<T>(iid: number, what: string, step: () => T, empty: T): T {
+  try {
+    return step();
+  } catch (err) {
+    log.warn(`#${iid} could not ${what} — carrying on without it`, { error: (err as Error)?.message ?? String(err) });
+    return empty;
+  }
+}
+
+function tokensLine(t: TokenCount, exact: boolean): string {
+  const counts = `in ${fmtTokens(t.input)} · out ${fmtTokens(t.output)} · cache read ${fmtTokens(t.cacheRead)} · cache write ${fmtTokens(t.cacheWrite)}`;
+  return exact ? counts : `${counts} (estimated)`;
+}
+
+/** One console line per session of the attempt: the orchestrator, then each handoff in order. */
+function logTelemetry(iid: number, lap: number, orchestratorMs: number, tel: { orchestrator: OrchestratorUsage; handoffs: HandoffRecord[] }): void {
+  const o = tel.orchestrator;
+  log.info(`#${iid} attempt ${lap} orchestrator ${o.model || '?'} ${fmtDuration(orchestratorMs)} ${tokensLine(o.tokens, o.exact)}`);
+  for (const h of tel.handoffs) {
+    log.info(`#${iid} attempt ${lap} handoff ${h.n} ${h.agent} ${h.model || '?'} ${fmtDuration(h.durationMs)} ${tokensLine(h.tokens, h.exact)}`);
+  }
+}
 
 export type ClaimDecision = 'fresh' | 'resume' | 'refuse';
 
@@ -95,22 +162,34 @@ function recompose(iid: number, worktree: string): void {
  * attempt is recorded twice — 'running' at the start, its outcome at the end —
  * so a conductor that dies mid-attempt still leaves the attempt on record.
  * `startLap` continues a resumed run's numbering; `ctx.resume` is the session
- * the first attempt continues.
+ * the first attempt continues. Before each attempt the ticket file is
+ * rewritten and the ledger's digest rebuilt; after it, the attempt's
+ * per-session telemetry goes into its record and onto the console.
  */
-export async function attemptLoop(ctx: AttemptContext, run: typeof runSession = runSession, startLap = 0): Promise<SessionOutput> {
+export async function attemptLoop(
+  ctx: AttemptContext, run: typeof runSession = runSession, startLap = 0, prep: AttemptPrep = REAL_PREP,
+): Promise<SessionOutput> {
   let lap = startLap;
   let resume = ctx.resume;
   for (;;) {
     recompose(ctx.iid, ctx.worktree);
+    safely(ctx.iid, 'write the ticket file', () => prep.writeTicket(ctx), undefined);
+    const digest = safely(ctx.iid, 'build the handoff digest', () => prep.digest(ctx), '');
     const startedAt = Date.now();
     const resumed = !!resume;
     recordPhase(ctx.iid, { phase: 'ticket', lap, status: 'running', startedAt, model: sessionModel(), resumed });
-    const out = await run({ ...ctx, lap, resume, previousAttempt: lap > 0 });
+    const out = await run({ ...ctx, lap, resume, previousAttempt: lap > 0, digest });
+    const endedAt = Date.now();
+    const tel = safely(ctx.iid, 'read the attempt\'s telemetry', () => prep.telemetry(ctx.iid, lap), {
+      orchestrator: { turns: 0, tokens: zeroTokens(), exact: false, model: '' }, handoffs: [],
+    });
     recordPhase(ctx.iid, {
-      phase: 'ticket', lap, status: out.status, startedAt, endedAt: Date.now(), model: sessionModel(),
+      phase: 'ticket', lap, status: out.status, startedAt, endedAt, model: sessionModel(),
       turns: out.turns, sessionId: out.sessionId, error: out.error, durationMs: out.durationMs, apiDurationMs: out.apiDurationMs,
       costUsd: out.costUsd, modelUsage: out.modelUsage, resumed, resultSubtype: out.resultSubtype,
+      orchestrator: tel.orchestrator, handoffs: tel.handoffs,
     });
+    safely(ctx.iid, 'log the attempt\'s telemetry', () => logTelemetry(ctx.iid, lap, out.durationMs ?? endedAt - startedAt, tel), undefined);
     if (out.status !== 'infra' || lap + 1 - startLap >= MAX_INFRA_ATTEMPTS) return out;
     resume = out.sessionId;
     lap += 1;
@@ -219,6 +298,97 @@ export async function leaseFor(
   return deps.leaseWorktree(runId, branch, recorded ? basename(recorded) : worktreeName(iid, runId));
 }
 
+/**
+ * A comeback: a fresh claim on a ticket an earlier run left behind, whose lease
+ * re-attached that run's branch. A resume keeps its own run directory, and a
+ * merged ticket is leased a newly stamped branch, so neither is one.
+ */
+export function isComeback(existing: RunJournal | null, resuming: boolean, lease: { branch: string }): boolean {
+  return !!existing && !resuming && !!existing.branch && lease.branch === existing.branch;
+}
+
+/** How the earlier run ended, as the digest tells it: `finished`, its blocked reason, or its bare status. */
+export function earlierOf(existing: RunJournal): string {
+  if (existing.status === 'done') return 'finished';
+  return typeof existing.blockedWhy === 'string' && existing.blockedWhy.trim() ? existing.blockedWhy : existing.status;
+}
+
+/**
+ * Copy an archived run's artifacts — notes, ledger, screenshots, its result
+ * file — into the new run's artifacts dir. False when there was nothing to copy
+ * or the copy failed; the run then starts clean.
+ *
+ * The earlier result file lands as `<iid>-result.prev.json`, never under the
+ * name result assembly reads: a comeback that ends without writing its own
+ * would otherwise be assembled from the earlier run's summary, MR and open
+ * findings, and be gated on stale data instead of on the missing file.
+ *
+ * The earlier ticket file is not carried at all. Every attempt writes the
+ * ticket as it is now, and a copy from last time, sitting under the same name,
+ * would stand in for a write that failed: the agents would read the old ticket
+ * and nothing would say so.
+ *
+ * The copy goes to a directory beside the artifacts dir first and is moved in
+ * only once it is whole, so a copy that fails part-way leaves the new run's
+ * artifacts as they were.
+ */
+export function carryForward(archived: string | null, iid: number): boolean {
+  if (!archived) return false;
+  const from = join(archived, 'artifacts');
+  if (!existsSync(from)) return false;
+  const dest = artifactDir(iid);
+  const staging = `${dest}.carry-${process.pid}`;
+  const names = artifactFiles(dest, iid);
+  const resultName = basename(names.result);
+  const ticketName = basename(names.ticket);
+  const moved: string[] = [];
+  try {
+    rmSync(staging, { recursive: true, force: true });
+    cpSync(from, staging, { recursive: true });
+    mkdirSync(dest, { recursive: true });
+    for (const name of readdirSync(staging)) {
+      if (name === ticketName) continue;
+      const target = join(dest, name === resultName ? resultName.replace(/\.json$/, '.prev.json') : name);
+      renameSync(join(staging, name), target);
+      moved.push(target);
+    }
+    return true;
+  } catch (err) {
+    for (const target of moved) rmSync(target, { recursive: true, force: true });
+    log.warn(`#${iid} could not carry the earlier run's artifacts forward`, { error: (err as Error)?.message ?? String(err) });
+    return false;
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The earlier run a journal says its run carries on from, or undefined when it
+ * is not a comeback. A conductor that restarts and resumes the run reads the
+ * boundary back from here, so the digest keeps its mark.
+ */
+export function earlierRunOf(j: RunJournal): EarlierRun | undefined {
+  if (typeof j.earlier !== 'string') return undefined;
+  return { how: j.earlier, entries: Number.isInteger(j.earlierEntries) ? j.earlierEntries! : 0 };
+}
+
+/**
+ * Carry an earlier run's artifacts into the new run and put on record what was
+ * carried: the run it continues, how that run ended, and how many ledger
+ * entries are that run's — counted now, before this run appends its own.
+ * Undefined, with nothing recorded, when there was nothing to carry.
+ */
+export function recordComeback(existing: RunJournal, archived: string | null, iid: number): EarlierRun | undefined {
+  if (!carryForward(archived, iid)) {
+    log.info(`#${iid} came back on run ${existing.runId}'s branch with nothing carried from it — starting clean`);
+    return undefined;
+  }
+  const earlier: EarlierRun = { how: earlierOf(existing), entries: readLedger(artifactFiles(artifactDir(iid), iid).ledger).length };
+  updateJournal(iid, { continues: existing.runId, earlier: earlier.how, earlierEntries: earlier.entries });
+  log.info(`#${iid} carries on from run ${existing.runId} (${earlier.how.replace(/\s+/g, ' ').slice(0, 120)}), ${earlier.entries} handoff(s) on its ledger`);
+  return earlier;
+}
+
 /** The latest session id the journal recorded, for resuming its conversation. */
 function lastSessionId(j: RunJournal): string | undefined {
   return [...j.phases].reverse().find((p) => p.sessionId)?.sessionId;
@@ -230,6 +400,14 @@ function lastSessionId(j: RunJournal): string | undefined {
  * `opts.signal` is the conductor's shutdown: it reaches the session, which
  * then ends `aborted` and stays resumable. `opts.force` is `--ticket`: it
  * bypasses the blocked cooldown (decideClaim).
+ *
+ * A fresh claim archives the earlier run's directory. When the lease
+ * re-attaches that run's branch (isComeback), the archived artifacts are
+ * carried into the new run, the journal records which run it `continues`, how
+ * that one ended and how many ledger entries are its, and every attempt's
+ * digest marks where it ended — so the orchestrator carries on from the
+ * earlier run's notes as well as its commits. A run resumed after its
+ * conductor died reads the same record back from its journal.
  */
 export async function runTicket(iid: number, opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<RunJournal['status']> {
   const issue = await getIssue(iid);
@@ -246,7 +424,7 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
   }
   const resuming = decision === 'resume' && existing !== null;
   const runId = resuming ? existing.runId : newRunId();
-  if (!resuming && existing) archiveRun(iid, existing.runId);
+  const archived = !resuming && existing ? archiveRun(iid, existing.runId) : null;
   ensureRunDirs(iid);
   writeJournal(resuming
     ? {
@@ -278,11 +456,17 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     // Compiles while the model plans; a failure here is a slower run, not a broken one.
     startRunApp({ iid, runId, worktree: lease.worktree, port });
 
+    // A resumed run reads what it carries on from back from its own journal;
+    // a ticket that has just come back carries it now and records it.
+    let earlier: EarlierRun | undefined;
+    if (resuming) earlier = earlierRunOf(existing);
+    else if (existing && isComeback(existing, resuming, lease)) earlier = recordComeback(existing, archived, iid);
+
     // Asked once, for mr-gate and the GitLab server's one-entry allowlist. When GitLab cannot
     // answer, mr-gate holds the MR writes to the path and the server runs without an allowlist.
     const projectId = (await resolvedProjectId()) ?? undefined;
     const out = await attemptLoop(
-      { iid, runId, ticket, worktree: lease.worktree, branch, port, signal: opts.signal, resume: resuming ? lastSessionId(existing) : undefined, projectId },
+      { iid, runId, ticket, worktree: lease.worktree, branch, port, signal: opts.signal, resume: resuming ? lastSessionId(existing) : undefined, projectId, earlier },
       runSession,
       resuming ? existing.phases.length : 0,
     );

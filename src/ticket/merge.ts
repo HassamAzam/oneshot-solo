@@ -13,14 +13,16 @@ import type { TicketResult } from './types.js';
 /** GitLab statuses the gate lets through; mergeNow rebases once on need_rebase. */
 const MERGEABLE = new Set(['mergeable', 'need_rebase', 'ci_still_running']);
 
-export function mergeGate(result: TicketResult, mr: MergeRequest, problems: string[], mode: 'auto' | 'manual'): { merge: boolean; why: string } {
-  if (mode !== 'auto') return { merge: false, why: 'merge.mode is manual' };
+/** What `auto` decides: every condition, in the order a reader should hear about them. */
+function autoVerdict(result: TicketResult, mr: MergeRequest, problems: string[]): { merge: boolean; why: string } {
   if (problems.length) return { merge: false, why: problems.join('; ') };
   const cases = result.cases ?? [];
   // Failures first: a lone failing case is reported as the failure it is, not as a missing pass.
   const fails = cases.filter((c) => c.verdict === 'fail');
   if (fails.length) return { merge: false, why: `${fails.length} case(s) failed: ${fails.map((c) => c.id).join(', ')}` };
   if (!cases.some((c) => c.verdict === 'pass')) return { merge: false, why: 'no case recorded a pass' };
+  const open = result.openFindings ?? [];
+  if (open.length) return { merge: false, why: `review finding(s) left open: ${open.slice(0, 3).join('; ')}` };
   const desc = (mr.description ?? '').toLowerCase();
   const unlisted = (result.regressions ?? []).filter((r) => !desc.includes(r.toLowerCase().slice(0, 40)));
   if (unlisted.length) return { merge: false, why: `regression(s) not listed in the MR: ${unlisted.join('; ')}` };
@@ -28,6 +30,17 @@ export function mergeGate(result: TicketResult, mr: MergeRequest, problems: stri
   const status = mr.detailed_merge_status;
   if (status && !MERGEABLE.has(status)) return { merge: false, why: `GitLab says ${status}` };
   return { merge: true, why: 'gate passed' };
+}
+
+/**
+ * Whether to merge, and why not. Every condition is evaluated whatever the
+ * mode: `manual` never merges, but the run a person reads before switching to
+ * `auto` is exactly the one that has to say what `auto` would have done.
+ */
+export function mergeGate(result: TicketResult, mr: MergeRequest, problems: string[], mode: 'auto' | 'manual'): { merge: boolean; why: string } {
+  const verdict = autoVerdict(result, mr, problems);
+  if (mode === 'auto') return verdict;
+  return { merge: false, why: verdict.merge ? 'merge.mode is manual — auto would have merged' : `merge.mode is manual — auto would refuse: ${verdict.why}` };
 }
 
 export interface MergeDeps {

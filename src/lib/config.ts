@@ -53,6 +53,16 @@ export function expandPath(p: string): string {
 
 // --------------------------------------------------------------- config files
 
+/** config/project.json `agents`: who implements each layer and who reviews which paths. */
+export interface AgentsConfig {
+  /** layer → the agent that implements it */
+  implement: Record<string, string>;
+  /** layer → path patterns; the first layer listed is the default for a path that matches none */
+  layers: Record<string, string[]>;
+  /** which reviewer looks at which paths */
+  review: Array<{ agent: string; paths: string[] }>;
+}
+
 /**
  * config/project.json: everything about the project that GITLAB_REPO_URL does
  * not say. The project itself is never read from here — that is gitlabRepo().
@@ -64,7 +74,52 @@ export interface ProjectConfig {
   merge: { mode: 'auto' | 'manual' };
   bugReproduction: boolean;
   hookPack?: string;
+  agents: AgentsConfig;
   seed: { links: string[]; copies: string[] };
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isName = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+const isPatternList = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(isName);
+
+function agentsFault(what: string): never {
+  throw new Error(`config/project.json agents.${what}`);
+}
+
+/**
+ * The `agents` block as the roster, the prompts and the dispatch guard rely on
+ * it, or an error naming what is wrong with it. Nothing downstream checks the
+ * shape again: a layer with no agent would be dispatched as `undefined`, and a
+ * reviewer with no paths would never be named for a review, both mid-run and
+ * without a word.
+ */
+export function agentsConfig(raw: unknown): AgentsConfig {
+  const block = isRecord(raw) ? raw : {};
+  const { implement, layers, review } = block;
+  if (implement === undefined || implement === null || (isRecord(implement) && Object.keys(implement).length === 0)) agentsFault('implement is required');
+  if (layers === undefined || layers === null || (isRecord(layers) && Object.keys(layers).length === 0)) agentsFault('layers is required');
+  if (review === undefined || review === null || (Array.isArray(review) && review.length === 0)) agentsFault('review is required');
+  if (!isRecord(implement)) agentsFault('implement must be an object: layer → the agent that implements it');
+  if (!isRecord(layers)) agentsFault('layers must be an object: layer → its path patterns');
+  if (!Array.isArray(review)) agentsFault('review must be a list of { agent, paths } rows');
+
+  for (const [layer, patterns] of Object.entries(layers)) {
+    if (!isPatternList(patterns)) agentsFault(`layers.${layer} must be a non-empty list of path patterns (strings)`);
+    if (!(layer in implement)) agentsFault(`implement.${layer} is missing — every layer in agents.layers needs the agent that implements it`);
+  }
+  for (const [layer, agent] of Object.entries(implement)) {
+    if (!isName(agent)) agentsFault(`implement.${layer} must be a non-empty string, the name of the agent that implements the layer`);
+  }
+  review.forEach((row: unknown, at) => {
+    if (!isRecord(row)) agentsFault(`review[${at}] must be an object: { agent, paths }`);
+    if (!isName(row.agent)) agentsFault(`review[${at}].agent must be a non-empty string, the reviewer's name`);
+    if (!isPatternList(row.paths)) agentsFault(`review[${at}].paths must be a non-empty list of path patterns (strings)`);
+  });
+  return {
+    implement: implement as Record<string, string>,
+    layers: layers as Record<string, string[]>,
+    review: review as Array<{ agent: string; paths: string[] }>,
+  };
 }
 
 let projectCache: ProjectConfig | null = null;
@@ -75,6 +130,7 @@ export function projectConfig(): ProjectConfig {
   for (const k of ['entry', 'exit', 'inReview', 'blocked']) {
     if (!labels?.[k]) throw new Error(`config/project.json labels.${k} is required`);
   }
+  const agents = agentsConfig(raw.agents);
   const branches = raw.branches as Record<string, unknown>;
   const merge = (raw.merge as { mode?: string } | undefined) ?? {};
   const seed = (raw.seed as { links?: string[]; copies?: string[] } | undefined) ?? {};
@@ -89,6 +145,7 @@ export function projectConfig(): ProjectConfig {
     merge: { mode: merge.mode === 'manual' ? 'manual' : 'auto' },
     bugReproduction: raw.bugReproduction !== false,
     hookPack: typeof raw.hookPack === 'string' && raw.hookPack ? raw.hookPack : undefined,
+    agents,
     seed: { links: seed.links ?? [], copies: seed.copies ?? [] },
   };
   return projectCache;
@@ -152,14 +209,17 @@ export function repoIdentity(): { repo: GitlabRepo | null; error: string | null 
 
 // ------------------------------------------------------------------ session
 
-/** The model the ticket session runs on. */
-export function sessionModel(): string { return envOr('ONESHOT_MODEL', 'claude-opus-5-5'); }
+/** The model the orchestrator — the session's main thread — runs on. */
+export function sessionModel(): string { return envOr('ONESHOT_MODEL', 'claude-fable-5-1'); }
 
 /** The session's turn cap, wall-clock timeout and idle watchdog; 0 is a value, not unset. */
 export function sessionCaps(): { maxTurns: number; timeoutMin: number; idleMin: number } {
   const n = (name: string, d: number): number => { const v = Number(envOr(name, '')); return Number.isFinite(v) && envOr(name, '') !== '' ? v : d; };
-  return { maxTurns: n('ONESHOT_MAX_TURNS', 600), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
+  return { maxTurns: n('ONESHOT_MAX_TURNS', 80), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
 }
+
+/** The model Solo's own stage agents run on. */
+export function stageModel(): string { return envOr('ONESHOT_STAGE_MODEL', 'opus'); }
 
 /** The one port the ticket's app runs on; there is no pool. */
 export function appPort(): number { return Number(envOr('ONESHOT_PORT', '8000')) || 8000; }
@@ -353,6 +413,20 @@ export function projectSessionEnv(): Record<string, string> {
 export function runDir(iid: number): string { return join(RUNS, String(iid)); }
 export function artifactDir(iid: number): string { return join(runDir(iid), 'artifacts'); }
 export function transcriptDir(iid: number): string { return join(runDir(iid), 'transcripts'); }
+
+export interface ArtifactFiles {
+  ticket: string; repro: string; design: string; plan: string;
+  cases: string; verify: string; result: string; ledger: string;
+}
+
+/** Every file a run keeps under its artifacts dir, named once so agents and conductor agree on them. */
+export function artifactFiles(dir: string, iid: number): ArtifactFiles {
+  const at = (suffix: string): string => join(dir, `${iid}-${suffix}`);
+  return {
+    ticket: at('ticket.md'), repro: at('repro.md'), design: at('design.md'), plan: at('plan.md'),
+    cases: join(dir, 'cases.json'), verify: at('verify.md'), result: at('result.json'), ledger: at('handoffs.md'),
+  };
+}
 
 // -------------------------------------------------------------- session env
 

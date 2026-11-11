@@ -18,10 +18,8 @@
  *     state/hook-errors.log. A guard that crashes closed would wedge every
  *     session on this machine, including Hassam's own.
  *
- * Every guard here is fail-open. The exception that used to live here —
- * deploy-guard, which failed CLOSED — went with the deploy phase; the runner
- * keeps the mechanism for whatever guard next needs it (FAIL_CLOSED in
- * src/ticket/hooks.ts).
+ * Every guard here is fail-open except handoff-guard, which fails CLOSED
+ * (FAIL_CLOSED in src/ticket/hooks.ts holds the reason).
  */
 
 const fs = require('node:fs');
@@ -108,6 +106,18 @@ function deny(reason) {
  */
 function postBlock(reason) {
   emit({ decision: 'block', reason });
+  process.exit(0);
+}
+
+/**
+ * Put `context` in front of whoever the event concerns, then exit 0. The answer
+ * is keyed by the event that fired (`input.hook_event_name`): one script serves
+ * SessionStart and SubagentStart, and a context filed under the other event's
+ * name is indistinguishable from one that was never sent.
+ */
+function inject(context, input) {
+  const hookEventName = (input && input.hook_event_name) || 'SessionStart';
+  emit({ hookSpecificOutput: { hookEventName, additionalContext: context } });
   process.exit(0);
 }
 
@@ -230,7 +240,7 @@ function envFile(key) {
 module.exports = {
   HOME, ONESHOT, STATE, PAUSE, PAUSE_QUOTA, PAUSE_NETWORK,
   phase, runId, ticket, bailIfNotOneshot,
-  readInput, emit, deny, postBlock, allow, logFailure, event,
+  readInput, emit, inject, deny, postBlock, allow, logFailure, event,
   isSideEffect, pauseFile, networkPaused,
   realish, isInside, expandTilde,
   loadConfig, envFile,

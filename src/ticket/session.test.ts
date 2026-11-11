@@ -7,7 +7,9 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classifySessionEnd, foldFrame, newFrameFold, shouldPark, sessionEnv, queryOptions, sessionMcpServers, NO_STRUCTURED_OUTPUT } from './session.js';
-import { SERVER_DENIED_TOOLS_REGEX } from './types.js';
+import { ORCHESTRATOR_SCHEMA, SERVER_DENIED_TOOLS_REGEX } from './types.js';
+import { orchestratorTools, roster } from './roster.js';
+import { projectConfig } from '../lib/config.js';
 
 process.env.ONESHOT_GITLAB_TOKEN = 'glpat-test';   // resolveToken() stops here: no desk file, no keychain lookup
 
@@ -46,12 +48,12 @@ test('foldFrame: the session id is taken from the first frame that carries one, 
 test('foldFrame: the first result frame settles and its session id stands; a trailing one is ignored', () => {
   const f = newFrameFold();
   foldFrame(f, init as never);
-  foldFrame(f, { type: 'result', subtype: 'success', session_id: 'from-result', num_turns: 9, structured_output: { summary: 's' }, result: '' } as never);
+  foldFrame(f, { type: 'result', subtype: 'success', session_id: 'from-result', num_turns: 9, structured_output: { outcome: 'finished' }, result: '' } as never);
   foldFrame(f, { type: 'result', subtype: 'error_during_execution', session_id: 'late', num_turns: 0, errors: ['x'] } as never);
   assert.equal(f.out.sessionId, 'from-result');
   assert.equal(f.out.turns, 9);
   assert.equal(f.out.resultSubtype, 'success');
-  assert.deepEqual(f.out.result, { summary: 's' });
+  assert.deepEqual(f.out.orchestrator, { outcome: 'finished' });
 });
 
 test('model prose that reads like a reset time neither stops the session nor parks the conductor', () => {
@@ -100,16 +102,66 @@ test('sessionEnv carries the identity, write scopes, artifacts and labels, and n
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
 });
 
-test('queryOptions pins the Solo contract', () => {
-  process.env.ONESHOT_SUPERPOWERS_PATH = '/sp';
-  const o = queryOptions({ iid: 1, runId: 'r-1', lap: 0, ticket: { iid: 1, title: 't', description: '', labels: [], notes: [], documents: [], externalDocs: [] }, worktree: '/wt', branch: 'b', port: 8000, previousAttempt: false }, { env: {}, abortController: new AbortController(), stderr: () => {} }) as Record<string, unknown>;
+const input = { iid: 1, runId: 'r-1', lap: 0, ticket: { iid: 1, title: 't', description: '', labels: ['Loop'], notes: [], documents: [], externalDocs: [] }, worktree: '/wt', branch: 'b', port: 8000, previousAttempt: false };
+
+test('queryOptions: the main thread is the orchestrator, holding the dispatch tool and StructuredOutput', () => {
+  for (const k of ['ONESHOT_MODEL', 'ONESHOT_MAX_TURNS', 'ONESHOT_STAGE_MODEL']) delete process.env[k];
+  const o = queryOptions(input, { env: {}, abortController: new AbortController(), stderr: () => {} }) as Record<string, unknown>;
+  const agents = o.agents as Record<string, { tools?: string[]; model?: string; effort?: string; prompt: string }>;
+  assert.equal(o.agent, 'solo-orchestrator');
+  assert.deepEqual(Object.keys(agents).sort(), ['solo-cases', 'solo-design', 'solo-mr', 'solo-orchestrator', 'solo-plan', 'solo-reproduce', 'solo-verify']);
+  assert.deepEqual(agents['solo-orchestrator']!.tools, orchestratorTools(projectConfig().agents));
+  assert.equal(agents['solo-orchestrator']!.model, 'claude-fable-5-1');
+  assert.equal(agents['solo-orchestrator']!.effort, 'low');
+  assert.ok(agents['solo-orchestrator']!.prompt.includes('/state/runs/1/artifacts/1-ticket.md'));
+  assert.equal(o.model, 'claude-fable-5-1');
+  assert.equal(o.cwd, '/wt');
+  assert.equal(o.maxTurns, 80);
+  assert.equal(o.systemPrompt, undefined);
+  assert.deepEqual(o.plugins, []);
+  assert.deepEqual(o.skills, []);
+  assert.equal(o.strictMcpConfig, true);
   assert.deepEqual(o.settingSources, ['project']);
-  assert.deepEqual(o.plugins, [{ type: 'local', path: '/sp' }]);
   assert.equal(o.permissionMode, 'bypassPermissions');
   assert.ok((o.disallowedTools as string[]).includes('AskUserQuestion'));
-  assert.equal((o.outputFormat as { type: string }).type, 'json_schema');
-  assert.equal(o.cwd, '/wt');
-  assert.equal(o.maxTurns, 600);
+  assert.deepEqual((o.outputFormat as { schema: unknown }).schema, ORCHESTRATOR_SCHEMA);
+  assert.ok(Object.keys(o.hooks as Record<string, unknown>).includes('PreToolUse'));
+});
+
+test('sessionEnv carries the roster for the guard', () => {
+  assert.equal(sessionEnv(input).ONESHOT_ROSTER, roster(projectConfig().agents).join(','));
+});
+
+test('foldFrame: a handoff that ends is noted once, with its agent, for the console line', () => {
+  const f = newFrameFold();
+  foldFrame(f, { type: 'system', subtype: 'task_started', session_id: SID, task_id: 'a1', tool_use_id: 'tu1', task_type: 'local_agent', subagent_type: 'backend-agent' } as never);
+  foldFrame(f, { type: 'system', subtype: 'task_started', session_id: SID, task_id: 'b7', task_type: 'local_bash' } as never);
+  foldFrame(f, { type: 'system', subtype: 'task_notification', session_id: SID, task_id: 'b7', status: 'completed' } as never);
+  assert.deepEqual(f.ended, []);                                             // a shell task is not a handoff
+  foldFrame(f, { type: 'system', subtype: 'task_notification', session_id: SID, task_id: 'a1', tool_use_id: 'tu1', status: 'completed', usage: { total_tokens: 900, tool_uses: 3, duration_ms: 2900 } } as never);
+  assert.deepEqual(f.ended, [{ agent: 'backend-agent', status: 'completed', durationMs: 2900, toolUses: 3 }]);
+});
+
+test('foldFrame: the result is the orchestrator\'s outcome; turns count the main thread only', () => {
+  const f = newFrameFold();
+  foldFrame(f, init as never);
+  foldFrame(f, { type: 'assistant', session_id: SID, parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'text', text: 'a' }] } } as never);
+  foldFrame(f, { type: 'assistant', session_id: SID, parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'tool_use', id: 'tu1', name: 'Agent', input: {} }] } } as never);
+  foldFrame(f, { type: 'assistant', session_id: SID, parent_tool_use_id: 'tu1', agent_id: 'a1', message: { id: 'x1', content: [{ type: 'text', text: 'agent' }] } } as never);
+  assert.equal(f.turns, 1);
+  foldFrame(f, { type: 'result', subtype: 'success', session_id: SID, num_turns: 1, structured_output: { outcome: 'blocked', reason: 'step 2 failed twice' }, result: '' } as never);
+  assert.deepEqual(f.out.orchestrator, { outcome: 'blocked', reason: 'step 2 failed twice' });
+  assert.equal(f.out.error, undefined);
+
+  const g = newFrameFold();
+  foldFrame(g, { type: 'result', subtype: 'success', session_id: SID, num_turns: 1, structured_output: { outcome: 'blocked' }, result: '' } as never);
+  assert.deepEqual(g.out.orchestrator, { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.equal(g.out.error, undefined);
+
+  const none = newFrameFold();
+  foldFrame(none, { type: 'result', subtype: 'success', session_id: SID, num_turns: 1, structured_output: { outcome: 'undecided' }, result: '' } as never);
+  assert.equal(none.out.orchestrator, null);
+  assert.equal(none.out.error, NO_STRUCTURED_OUTPUT);
 });
 
 type Stdio = { command: string; args: string[]; env: Record<string, string> };

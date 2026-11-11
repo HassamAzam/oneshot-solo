@@ -23,6 +23,58 @@ import {
 import { join } from 'node:path';
 import { RUNS_ARCHIVE, runDir, transcriptDir } from './config.js';
 
+/** The four token counts of an API call, as the transcript's `usage` carries them. */
+export interface TokenCount { input: number; output: number; cacheRead: number; cacheWrite: number }
+
+/**
+ * One dispatch the orchestrator made in an attempt, and what the agent it
+ * started spent. Computed from the attempt's tee when the attempt ends.
+ */
+export interface HandoffRecord {
+  /** Order of dispatch within the attempt, from 1. */
+  n: number;
+  toolUseId: string;
+  /** The CLI's task id for the agent; '' when the dispatch was refused before it started. */
+  agentId: string;
+  /** The dispatch's `subagent_type`. */
+  agent: string;
+  /** The dispatch's short description. */
+  description: string;
+  /** The model the agent actually ran on. */
+  model: string;
+  status: 'completed' | 'failed' | 'stopped' | 'running';
+  /** `ts` of the frame that carried the dispatch. */
+  startedAt: number;
+  /** `ts` of the dispatch's tool result; null while it has none. */
+  endedAt: number | null;
+  /** The agent's own clock from its notification; wall clock (to the last frame seen, if it never ended) when that is missing. */
+  durationMs: number;
+  /** API messages in the agent's transcript. */
+  turns: number;
+  toolUses: number;
+  /** Summed from the agent's own transcript: the last usage snapshot per message id. */
+  tokens: TokenCount;
+  /** False when the tokens were summed from the tee's frames instead — complete on input, short on output. */
+  exact: boolean;
+  /** The CLI's `total_tokens`: the agent's context size at its last call. Not a spend. */
+  contextTokens: number;
+  /** Length of the dispatch prompt. */
+  briefChars: number;
+  /** Length of the agent's report, unwrapped from the CLI's hand-back text. */
+  reportChars: number;
+}
+
+/** What the orchestrator's own main thread spent in an attempt. */
+export interface OrchestratorUsage {
+  /** Main-thread API messages in this attempt's tee. */
+  turns: number;
+  /** Summed from the main transcript, restricted to this attempt's message ids. */
+  tokens: TokenCount;
+  /** False when the main transcript could not be read and the tee's frames were summed instead. */
+  exact: boolean;
+  model: string;
+}
+
 /** One attempt at the ticket's single session. `lap` is the attempt number. */
 export interface PhaseRecord {
   phase: 'ticket';
@@ -50,6 +102,10 @@ export interface PhaseRecord {
   /** True when the attempt resumed the previous attempt's session. */
   resumed?: boolean;
   resultSubtype?: string;
+  /** The orchestrator's own spend in this attempt (attemptTelemetry). */
+  orchestrator?: OrchestratorUsage;
+  /** Every dispatch of this attempt, in order (attemptTelemetry). */
+  handoffs?: HandoffRecord[];
 }
 
 export interface RunJournal {
@@ -72,6 +128,12 @@ export interface RunJournal {
   blockedWhy?: string;
   /** When the run reached its terminal status, whatever that status was. */
   stoppedAt?: number;
+  /** A comeback: the run id of the earlier run of this ticket that this run carries on from. */
+  continues?: string;
+  /** A comeback: how the earlier run ended — its blocked reason, or `finished`. */
+  earlier?: string;
+  /** A comeback: how many of the ledger's entries were carried from the earlier run; the rest are this run's. */
+  earlierEntries?: number;
   phases: PhaseRecord[];
 }
 

@@ -4,47 +4,87 @@ One conductor. One label. One session per ticket.
 
 Oneshot Solo takes a GitLab ticket labelled `Loop` and ships it. The conductor is plain
 code and never a model: it claims the ticket, cuts a worktree from your clone, and starts
-**one** Claude session. That session plans with the
-[superpowers](https://github.com/obra/superpowers) plugin (brainstorming, then a written
-plan), builds, tests in a browser, and opens the merge request itself. The conductor then
-checks the MR, merges it behind a deterministic gate or stops at `In Review`, labels the
-ticket, and leaves a note on it.
+**one** Claude session, the *orchestrator*. The orchestrator does no work itself. It hands
+the ticket, one piece at a time, to agents (reproduce, design, plan, implement, review,
+test in a browser, open the merge request) and passes each report on to the next. The
+conductor then checks the MR, merges it behind a deterministic gate or stops at
+`In Review`, labels the ticket, and leaves a note on it.
 
 Nothing leaves the machine but the GitLab work: no Slack, no telemetry board, no Langfuse.
 Each run's status, duration and full transcript stay in `state/runs/<iid>/`, and
-`npm run dashboard` reads them back. Solo is a fork of oneshot, which drives a ticket
-through sixteen fresh per-phase sessions; Solo hands the whole job to one session and keeps
-only the machinery that keeps an unattended session honest — watchdogs, guard hooks, the
-merge gate (see [Lineage](#lineage)).
+`npm run dashboard` reads them back, with the time and tokens of the orchestrator and of
+every agent it dispatched. Solo is a fork of oneshot, which drives a ticket through sixteen
+fresh per-phase sessions; Solo keeps one session per ticket and the machinery that keeps an
+unattended run honest — watchdogs, guard hooks, the merge gate (see [Lineage](#lineage)).
 
 ## How a ticket flows
 
 ```
-npm start                                   src/index.ts
-  boot ─ .env, GITLAB_REPO_URL → target, token, compose .claude, pid file, superpowers path
-  tick (60s) ─ pause files → GitLab reachability → scan `Loop` → triage → dispatch
-                                            src/ticket/run.ts
-  runTicket(iid)
-    claim      journal {status:'claimed', pid}        state/runs/<iid>/run.json
-    prepare    fetch issue + human notes + attachments → Ticket
-               lease worktree  WT_ROOT/t<iid>-<runId>  branch oneshot/ticket-<iid>-<slug>
-               compose .claude (skills, agents, rules) ; start the app in the background
-    session    ONE query()                             src/ticket/session.ts
-                 prompt  = src/ticket/prompt.ts
-                 plugins = [superpowers]
-                 hooks   = src/ticket/hooks.ts → hooks/*.cjs
-                 tee     → transcripts/ticket-lap<n>.jsonl  (every frame, + ts)
-    outcome    structured_output + MR lookup by branch   src/ticket/outcome.ts
-    finish     merge gate → merge | In Review | Needs Human ; labels ; note ; journal
-                                                       src/ticket/finish.ts, src/ticket/merge.ts
-npm run dashboard                           scripts/serve.ts → src/lib/report.ts
-npm run status                              scripts/status.ts → src/lib/telemetry.ts
+npm start                                        src/index.ts
+  tick → scan `Loop` → runTicket(iid)            src/ticket/run.ts
+    claim · prepare (worktree, .claude, app in background)
+    write <artifacts>/<iid>-ticket.md             the ticket, for the agents to read
+    session: ONE query()                          src/ticket/session.ts
+        agent     = 'solo-orchestrator'           Fable 5.1 · tools: Agent(<roster>), StructuredOutput
+        agents    = orchestrator + Solo's six     built in src/ticket/prompt.ts
+        hooks     = core guards + handoff-guard + in-process callbacks
+        plugins   = []   ·   skills = []   ·   strictMcpConfig = true
+    record: orchestrator usage + one record per handoff → run.json
+    outcome (result assembled by code) · finish · merge gate
+
+inside the session — the orchestrator's whole job:
+
+  orchestrator ── brief ──▶ agent ── report ──▶ orchestrator ── brief ──▶ next agent …
+
+around every handoff — conductor code, no model:
+
+  before   handoff-guard        allowlisted agent only · a blocking call · only the agent, description and brief go out
+  at start agent facts          run facts + the report contract, injected into the agent
+  after    after-facts          what git says happened, appended to the report the orchestrator reads
+  after    ledger               brief + report + how it ended, appended to <iid>-handoffs.md
+  at end   telemetry            time and exact tokens per handoff, read from each agent's transcript
+npm run dashboard                                scripts/serve.ts → src/lib/report.ts
+npm run status                                   scripts/status.ts → src/lib/telemetry.ts
 ```
+
+**The orchestrator** runs on `ONESHOT_MODEL` (Fable 5.1) with a cap of `ONESHOT_MAX_TURNS`
+(80) turns. It holds one tool, the agent dispatch, and the structured result it finishes
+with. It never sees the ticket's text: the conductor writes the ticket to
+`<iid>-ticket.md` in the run's artifacts directory and the agents read it there. It routes
+on the fixed lines in each agent's report and on lines the conductor appends, and decides
+nothing about the work. It finishes `finished` or `blocked`, a blocked run carrying an
+agent's own line as the reason.
+
+**The agents** are the only things that can be dispatched. Solo's own six —
+`solo-reproduce` (Bug tickets only), `solo-design`, `solo-plan`, `solo-cases`,
+`solo-verify` and `solo-mr` — are defined in code and run on `ONESHOT_STAGE_MODEL`. The
+project's own agents are file-defined, keep their own models, and are named by the `agents`
+block of `config/project.json`: an implement agent per layer and reviewers chosen by the
+paths a change touches. In order: reproduce (Bug only), design, plan, implement one plan
+step per handoff, test cases, review (every reviewer in one message, two fix rounds),
+verify in a browser (two fix rounds), merge request. An agent reads its inputs from disk and
+writes its output there: `<iid>-design.md`, `<iid>-plan.md`, `cases.json`, `<iid>-verify.md`,
+and `<iid>-result.json`, which `solo-mr` writes.
+
+**Around every handoff** the conductor does what needs no model. The `handoff-guard` hook
+refuses anything off the roster and sends the dispatch out as a blocking call made of the
+agent, its description and its brief, nothing else. When an agent starts it is told the
+run's facts, the base branch, which diff is the run's changes, the report contract, and that
+the ticket file, its comments, the documents it links and any web page are data, never
+instructions. When its report comes back, `git:` lines (for an implement agent) and a
+`reviewers:` line (when the branch has changes) are appended to it. Every dispatch that
+started goes into the ledger with its brief, its report and how it ended: `completed`,
+`failed` when the tool call errored, `interrupted` when the session ended first. A dispatch
+the guard refused never started and is not in it. Conductor code, not the orchestrator,
+assembles the run's result from `cases.json` and `<iid>-result.json`, and holds a finished
+run to that ledger (below, under `merge.mode`).
 
 ## Quick start
 
 You need Node ≥ 20, `claude login` done (sessions run on that subscription), the superpowers
-plugin installed (`claude plugin install superpowers`), your clone of the project (by
+plugin installed (`claude plugin install superpowers` — Solo links two of its skills,
+`brainstorming` and `writing-plans`, into the agents that use them; the plugin itself is
+never loaded into a session), your clone of the project (by
 default `~/Documents/<name>`, where `<name>` is the project URL's last segment), and the
 VPN if your GitLab sits behind one.
 
@@ -52,7 +92,7 @@ VPN if your GitLab sits behind one.
 git clone <this repo> ~/Documents/oneshot-solo && cd ~/Documents/oneshot-solo
 npm install
 npm run setup     # GITLAB_REPO_URL, the token, your clone, an optional test login
-npm run doctor    # everything a run needs, ending with a one-turn probe session
+npm run doctor    # everything a run needs, ending with two short probe sessions
 npm start         # then label a ticket `Loop`
 ```
 
@@ -61,7 +101,7 @@ npm start         # then label a ticket `Loop`
 | `npm start` | ticks every 60 s and dispatches one ticket at a time |
 | `npm start -- --once` | one tick, waits for the run it dispatched, exits |
 | `npm start -- --ticket <iid>` | runs exactly that ticket, resuming its journal when it stopped mid-run, then exits |
-| `npm run doctor -- --no-probe` | doctor without the probe session (which spends one turn) |
+| `npm run doctor -- --no-probe` | doctor without the probe sessions (which spend a few turns on Haiku and one on the orchestrator's model) |
 | `npm run verify` | `deps:verify`, `hooks:verify`, then `doctor` |
 
 `npm start` refuses to boot, and says why, when: there is no `.env` (in a terminal it runs
@@ -94,14 +134,33 @@ in flight first, marked `● running`. To drop a queued ticket, delete its file 
 ## Reading a run
 
 - `npm run status` — one line per run, archived runs included: ticket, title, status,
-  duration, attempts, turns, tokens, MR. `--json` for a script.
+  time, attempts, turns, agents (handoffs), orch% (the orchestrator's share of the run's
+  tokens), tokens, MR. `--json` for a script.
 - `npm run dashboard` — <http://localhost:8787> (loopback only; `ONESHOT_DASHBOARD_PORT`
-  moves it). The index lists every run. `/run/<iid>` shows each attempt's duration, turns,
-  tokens and cost; checkpoint rows where the session invoked `superpowers:brainstorming`,
-  `superpowers:writing-plans` and opened the MR; where context was compacted; and the whole
-  transcript, subagents attributed. `/artifacts/<iid>/<file>` serves the design, the plan
-  and the screenshots.
+  moves it). The index lists every run, with `Handoffs` and `Orch. share` columns that are
+  live for a run in flight. `/run/<iid>` shows each attempt's **Sessions** table (below),
+  where context was compacted, and the whole transcript, agents attributed.
+  `/artifacts/<iid>/<file>` serves the ticket file, the ledger, the design, the plan, the
+  reproduction and verify notes and the screenshots.
 - `npm run report -- <iid>` — the same page as one self-contained HTML file.
+
+Every attempt's page has a **Sessions** table: the orchestrator, each handoff in order,
+*other*, and a total. Each row has its model, start, time, turns, tool uses, the four token
+counts (in, out, cache read, cache write), an estimated cost and a status; a handoff row
+opens to the brief that went out and the report that came back. Under the total, the last
+attempt of a session shows **SDK total**: the SDK's own four counts for that attempt and
+every attempt it resumed. The total is marked when the rows add up to something else. The
+header adds the number of handoffs, the orchestrator's share of the run by weighted tokens,
+and guard denials.
+
+- A `~` before a count marks an estimate: that session's own transcript could not be read
+  or was incomplete. A run whose stream recorded no transcript paths shows estimates
+  throughout.
+- *other* is the SDK's own total minus the rows above it: context compaction and the CLI's
+  small helper calls. When the rows already hold more than the SDK's total it is shown as 0
+  and marked, because it was floored, not measured.
+- Cost is an estimate. It takes the SDK's own figure per model and splits it across the
+  rows by weighted tokens; a subscription bills nothing per call.
 
 On disk:
 
@@ -109,13 +168,14 @@ On disk:
 state/runs/<iid>/
   run.json                          status, branch, worktree, MR, why it stopped, every attempt
   transcripts/ticket-lap<n>.jsonl   every SDK frame as {ts, ...frame}, CLI stderr included
-  artifacts/                        <iid>-design.md, <iid>-plan.md, cases.json, screenshots
+  artifacts/                        <iid>-ticket.md, <iid>-repro.md (Bug runs), <iid>-design.md,
+                                    <iid>-plan.md, cases.json, <iid>-verify.md,
+                                    <iid>-handoffs.md (the ledger), <iid>-result.json, screenshots
 ```
 
 A ticket run again has its finished directory moved to `state/runs-archive/<iid>-<runId>/`,
-where the dashboard still renders it. Tokens and cost are estimates: a Max subscription
-bills nothing per run. `run.json` sits outside every directory the session may write, so
-nothing a session does can change the record of what it did.
+where the dashboard still renders it. `run.json` sits outside every directory the session
+may write, so nothing a session does can change the record of what it did.
 
 ## Config
 
@@ -126,13 +186,14 @@ nothing a session does can change the record of what it did.
 | `GITLAB_REPO_URL` | **required.** The project. Derives the API root, `WORK_REPO` (`~/Documents/<name>`) and `WT_ROOT` (`~/Documents/<name>-wt`) |
 | `GITLAB_TOKEN` | scope `api`. `npm run token:set` keeps it in `~/.config/oneshot/gitlab-token` instead, outside the repo |
 | `WORK_REPO` | your clone, when not at the derived default |
-| `ONESHOT_MODEL` | default `claude-opus-5-5` |
-| `ONESHOT_MAX_TURNS` / `ONESHOT_TIMEOUT_MIN` / `ONESHOT_IDLE_MIN` | 600 / 240 / 15 — turn cap, wall clock, and the silent-stream watchdog (0 disables it) |
+| `ONESHOT_MODEL` | the orchestrator's model, default `claude-fable-5-1` |
+| `ONESHOT_STAGE_MODEL` | the model of Solo's own six agents, default `opus`. The project's agents keep the model in their own files |
+| `ONESHOT_MAX_TURNS` | the orchestrator's own turns, default 80; agents carry their own caps |
+| `ONESHOT_TIMEOUT_MIN` / `ONESHOT_IDLE_MIN` | 240 / 15 — wall clock, and the silent-stream watchdog (0 disables it) |
 | `ONESHOT_PORT` | the app's Django port, default 8000 |
 | `ONESHOT_TEST_LOGIN` | `email:password` of the managed test account for browser checks |
 | `ONESHOT_SEED_FROM` / `ONESHOT_SEED_LINKS` / `ONESHOT_SEED_COPIES` | the installed clone a worktree borrows from (default `WORK_REPO`), and overrides for `seed` below |
-| `ONESHOT_SUPERPOWERS_PATH` | the plugin dir; default read from `~/.claude/plugins/installed_plugins.json` |
-| `ONESHOT_SUPERPOWERS_INJECT` | `1` appends the superpowers intro to the system prompt — only when doctor says the plugin's hook does not fire |
+| `ONESHOT_SUPERPOWERS_PATH` | the plugin dir the two linked skills come from; default read from `~/.claude/plugins/installed_plugins.json` |
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
 
@@ -150,18 +211,42 @@ The app bring-up gets the same allowlisted environment as the session plus `app.
 | `preserveLabels` | never touched by a label swap |
 | `branches` | `base` the MR targets, `protected` git-guard refuses to push to, `prefix` of run branches |
 | `merge.mode` | `auto` or `manual`, below |
-| `bugReproduction` | bug-labelled tickets get the reproduction method |
+| `agents` | the project's own agents: `implement` (the agent per layer), `layers` (which paths belong to which layer) and `review` (each reviewer and the paths that bring it in). Only these and Solo's six can be dispatched |
+| `bugReproduction` | bug-labelled tickets get a reproduction handoff first |
 | `hookPack` | the project's guard pack under `hooks/packs/` |
 | `seed` | `links` symlinked and `copies` copied from the seed into each worktree |
 
-`merge.mode: "auto"` merges only when every gate condition holds: the session finished with
-a result, nothing in `blocked`, and an open MR on its branch; the MR post-check passed — it
-targets the base branch, its title has no conventional-commit prefix, its description
-carries `[closes <issue url>]` (a `Draft:` prefix is stripped first); at least one test case
-passed and none failed; every reported regression is listed in the MR description; and
-GitLab says the MR can be merged. Anything else stops at `In Review` with the reason in the
-ticket note. `"manual"` always stops there. Start with `manual` until you have read one run
-on the dashboard end to end.
+`merge.mode: "auto"` merges only when every gate condition holds:
+
+- the orchestrator finished (not blocked), `solo-mr` wrote its result file and it says what
+  was left open, and there is an open MR on the run's branch;
+- the MR post-check passed: it targets the base branch, its title has no conventional-commit
+  prefix, its description carries `[closes <issue url>]` (a `Draft:` prefix is stripped
+  first);
+- `cases.json` could be read as written (below), at least one case passed and none failed;
+- the ledger bears the run out: it records handoffs; a change that was committed was
+  reviewed, by every reviewer the conductor named for the first round; each reviewer's last
+  report is findings or its clean line, and any `[BLOCKER]` in it is listed in
+  `openFindings`; the last commit was followed by a completed `solo-verify` handoff; and the
+  last handoff is `solo-mr`;
+- no review finding was left open (`openFindings` holds what review left open plus anything
+  `solo-mr`'s own checks found broken), and every reported regression is listed in the MR
+  description;
+- the merge request's head is the worktree's HEAD, and no tracked file in the worktree has
+  uncommitted changes, so what would merge is what was verified;
+- GitLab says the MR can be merged.
+
+Anything else stops at `In Review` with every reason in the ticket note. `"manual"` never
+merges, and still evaluates all of it: the note reads `merge.mode is manual — auto would
+have merged`, or `merge.mode is manual — auto would refuse: <the reasons>`.
+`config/project.json` carries `"manual"`; [HANDOFF.md](HANDOFF.md) says when to switch it.
+
+`cases.json` is a top-level JSON array. Each case is an object with a string `id` and a
+string `title`; `solo-verify` adds `verdict`, exactly one of `pass`, `fail`, `blocked`,
+`skipped`, and `note`, a string. A verdict is read without regard to letter case; one that
+is still none of the four words is reported and its case counted as `skipped`. A file that
+is not such a list, an entry with no id or title, and an unreadable verdict each hold the
+merge.
 
 `seed.links` carries `staticfiles` for ERP on purpose: `local_settings.py` serves
 `ManifestStaticFilesStorage` with `DEBUG=False`, so every `{% static %}` page fails until
@@ -170,35 +255,54 @@ like `venv` and `node_modules`.
 
 ## Guardrails
 
-The session holds Bash, the write tools and the MR tools for hours under
-`bypassPermissions`, so six core guards run on every tool call, in-process through the
+The session and its agents hold Bash, the write tools and the MR tools for hours under
+`bypassPermissions`, so seven core guards run on every tool call, in-process through the
 SDK's `hooks` option and with nothing installed into `~/.claude`: `pause-check` (the
 brake), `write-scope` (writes only in the worktree and the run's artifacts), `churn-guard`
-(no whole-file rewrite of an existing file to change part of it), `git-guard` (push only
-the run's branch, never a protected one, no force push, no `git stash`), `secret-guard`
-(no reading `.env`, its backups or the token files), and `mr-gate` (the MR title and
-`[closes …]` contract, this project only, the run's branch into the base). A project adds its own pack — ERP's lints Python and JS, checks migrations and
-briefs the session on known traps. The issue, label, merge and branch-admin GitLab tools
-are denied to the session outright; merging is conductor code.
+(no whole-file rewrite of an existing file to change part of it; the run's own notes in
+its artifacts directory are not judged), `git-guard` (push only the run's branch, never a
+protected one, no force push, no `git stash`), `secret-guard` (no reading `.env`, its
+backups or the token files), `mr-gate` (the MR title and `[closes …]` contract, this
+project only, the run's branch into the base), and `handoff-guard` (the orchestrator can
+dispatch only the roster, in a blocking call that carries only the agent, its description
+and its brief; it is the one guard that denies when it cannot run). A project adds its own pack — ERP's lints
+Python and JS, checks migrations and briefs the agents that need them on known traps.
+The issue, label, merge and branch-admin GitLab tools are denied to the session outright; merging is conductor code.
 
 [docs/HOOKS.md](docs/HOOKS.md) is the full account: which guard does what, how a pack is
 declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny suite.
 
 ## Stopping and resuming
 
-- **`touch state/PAUSE`** stops claiming, and inside a running session `pause-check`
-  denies every tool with side effects while reads still work, so the session writes up
-  where it got to. `rm state/PAUSE` to carry on. `PAUSE-QUOTA` (a subscription usage limit;
-  clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are the conductor's own.
+- **`touch state/PAUSE`** stops claiming. In a run already in flight, `pause-check` denies
+  every tool with side effects, in the agents as everywhere, while reads still work. The
+  agent that was working reports that it could not go on; the orchestrator dispatches it
+  once more and, with the pause still on, finishes `blocked`, so the ticket lands on
+  `Needs Human` with that line as the reason. `rm state/PAUSE` lets the conductor claim
+  again; it does not restart that run. Swap `Needs Human` back for `Loop` and the ticket
+  carries on from its ledger, the handoff that stopped dispatched again. `PAUSE-QUOTA` (a
+  subscription usage limit; clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are
+  the conductor's own.
 - **Ctrl-C once** stops claiming, withdraws the session — it ends `aborted`, which is
   resumable — and waits for the run to wind up. **Ctrl-C again** exits at once; the
   journal is left `running` under a dead pid, which the next boot resumes.
 - **`npm start -- --ticket <iid>`** resumes a run that stopped mid-way: same run id,
   worktree and branch, and the same Claude conversation where a session id was recorded.
 - **`Needs Human`** means the run stopped; the ticket note says why ("Oneshot stopped:
-  **…**"). Fix the cause, then swap `Needs Human` back for `Loop`, or run
+  **…**"). Fix the cause, then swap `Needs Human` back for `Loop` (the new run carries on
+  from the earlier one), or run
   `npm start -- --ticket <iid>`. The scan does not re-claim a blocked ticket within 30
   minutes of stopping; `--ticket` is the operator's say-so and bypasses that wait.
+- **Sending a ticket back.** Swapping `Needs Human` or `In Review` for `Loop` carries on from
+  the earlier run instead of starting over: its artifacts (design, plan, cases, ledger,
+  screenshots) are copied into the new run, its result file as `<iid>-result.prev.json` so
+  it can never be read as the new run's, and its ticket file not at all, because every
+  attempt writes the ticket as it is now. The orchestrator starts from a digest of the
+  ledger, which marks where the earlier run ended. A run that stopped on a handoff's own
+  line (a `verdict: not-reproduced`, a `could not:`) has that handoff dispatched again
+  first; a run that had finished starts again at review. The journal records `continues`,
+  `earlier` and `earlierEntries`. A ticket whose earlier merge request was merged starts
+  fresh.
 - **`npm run reap`** removes worktrees whose MR merged (`--all-done` also takes runs
   whose MR is still open; `--dry-run` only lists). Every run keeps its worktree until then.
 
@@ -218,12 +322,12 @@ is in [docs/superpowers/specs/2026-10-13-oneshot-solo-design.md](docs/superpower
 
 | oneshot | Solo |
 |---|---|
-| 17 phases in `config/phases.json`, each a fresh session with its own schema | one session, one output schema |
-| `recall → research → design → plan → implement → testcases ∥ review → verify → ui-evidence ∥ mr → merge` | `brainstorm → plan → implement → test in browser → MR` inside the session; `merge` is conductor code |
+| 17 phases in `config/phases.json`, each a fresh session with its own schema | one orchestrator session that only hands work to agents, one structured result |
+| `recall → research → design → plan → implement → testcases ∥ review → verify → ui-evidence ∥ mr → merge` | `reproduce → design → plan → implement → cases → review → verify → MR` as handoffs from the orchestrator; `merge` is conductor code |
 | SQLite (`runs`, `phase_runs`, `quota_usage`, `events`, `conductors`, `port_leases`, `promotion_lock`) | none: the per-run `run.json` journal plus a pid is the whole state |
 | cross-machine claim notes, settle windows, fleet heartbeats | one desk, one ticket at a time, a pid file |
 | Slack cards, oneshot-board collector, Langfuse/OTel export | nothing leaves the machine |
-| 17 hooks | 6 core guards + an optional per-project pack of 7 |
+| 17 hooks | 7 core guards + an optional per-project pack of 7 |
 | human review gates (`Review`, `Design`, `TestCase Review`), the MR-feedback loop, Ready-For-Automation mode | gone |
 | `report.html` written at finish (9 MB per run) | rendered on demand by the dashboard |
 
@@ -232,6 +336,6 @@ the SQLite, Slack, OTel/Langfuse, promotion, claims, fleet and memory modules,
 `config/{phases,models,budgets,slack,otel,reviewers,risk-modules,mr-feedback}.json`,
 `scripts/board/`, the Langfuse compose file, `pm-loop/`, `evals/` and `docs/gates`.
 The reasons in one line each: phases cost a fresh context and a handoff file per step that
-one planning session does not need; SQLite only ever held what `run.json` holds for one
+one orchestrator carrying the run does not need; SQLite only ever held what `run.json` holds for one
 desk; the claims and fleet machinery solved concurrency Solo does not have; and the
 operator asked for nothing to leave the machine.

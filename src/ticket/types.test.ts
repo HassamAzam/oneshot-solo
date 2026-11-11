@@ -1,27 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseTicketResult, isBlocked, RESULT_SCHEMA, DENIED_TOOLS, SERVER_DENIED_TOOLS_REGEX } from './types.js';
-
-test('parseTicketResult accepts the full shape and tolerates missing optionals', () => {
-  const r = parseTicketResult({ summary: 'did it', mrIid: 12, mrUrl: 'https://g/!12', cases: [{ id: 'TC1', title: 'happy', verdict: 'pass' }], assumptions: ['x'] });
-  assert.equal(r?.mrIid, 12);
-  assert.equal(r?.cases?.[0]?.verdict, 'pass');
-  assert.equal(parseTicketResult({ summary: 's' })?.cases, undefined);
-  assert.equal(parseTicketResult(null), null);
-  assert.equal(parseTicketResult({ nope: 1 }), null);
-  assert.equal(parseTicketResult({ summary: 's', mrIid: 'twelve' })?.mrIid, undefined);   // wrong type dropped, not fatal
-});
+import { ORCHESTRATOR_SCHEMA, parseOrchestratorResult, isBlocked, DENIED_TOOLS, SERVER_DENIED_TOOLS_REGEX } from './types.js';
 
 test('isBlocked treats missing, null and blank the same', () => {
-  assert.equal(isBlocked(parseTicketResult({ summary: 's' })), null);
-  assert.equal(isBlocked(parseTicketResult({ summary: 's', blocked: null })), null);
-  assert.equal(isBlocked(parseTicketResult({ summary: 's', blocked: '   ' })), null);
-  assert.equal(isBlocked(parseTicketResult({ summary: 's', blocked: 'needs a migration decision' })), 'needs a migration decision');
+  assert.equal(isBlocked({ summary: 's' }), null);
+  assert.equal(isBlocked({ summary: 's', blocked: null }), null);
+  assert.equal(isBlocked({ summary: 's', blocked: '   ' }), null);
+  assert.equal(isBlocked({ summary: 's', blocked: 'needs a migration decision' }), 'needs a migration decision');
   assert.equal(isBlocked(null), null);
-});
-
-test('RESULT_SCHEMA requires only summary; blocked is optional on purpose', () => {
-  assert.deepEqual((RESULT_SCHEMA as { required: string[] }).required, ['summary']);
 });
 
 test('DENIED_TOOLS holds AskUserQuestion and every issue/label/merge/branch-protection tool, not the MR tools', () => {
@@ -58,4 +44,16 @@ test('the server-side deny regex, with modify mode, blocks every denied GitLab t
   assert.deepEqual(open, [], 'denied tools the server would still expose');
   const overreach = registry.allTools.map((t) => t.name).filter((n) => !denied.includes(n) && rx.test(n));
   assert.deepEqual(overreach, [], 'tools the regex would take from the session');
+});
+
+test('parseOrchestratorResult: finished, blocked with a reason, and nothing else', () => {
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'finished' }), { outcome: 'finished' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: 'step 2 failed twice: could not: no such model' }),
+    { outcome: 'blocked', reason: 'step 2 failed twice: could not: no such model' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked' }), { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: '   ' }), { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.deepEqual(parseOrchestratorResult({ outcome: 'blocked', reason: 7 }), { outcome: 'blocked', reason: 'blocked with no reason given' });
+  assert.equal(parseOrchestratorResult({ outcome: 'done' }), null);
+  assert.equal(parseOrchestratorResult(null), null);
+  assert.deepEqual((ORCHESTRATOR_SCHEMA as { required: string[] }).required, ['outcome']);
 });

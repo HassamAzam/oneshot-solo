@@ -8,10 +8,10 @@ import './test-project-env.js';
 test('projectConfig parses the Solo shape and nothing else', async () => {
   const { projectConfig } = await import('./config.js');
   const cfg = projectConfig();
-  assert.deepEqual(Object.keys(cfg).sort(), ['branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
+  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
   assert.equal(cfg.labels.entry, 'Loop');
   assert.equal(cfg.labels.inReview, 'In Review');
-  assert.equal(cfg.merge.mode, 'auto');
+  assert.equal(cfg.merge.mode, 'manual');
   assert.deepEqual(cfg.seed.links, ['venv', 'node_modules', 'staticfiles']);
 });
 
@@ -24,8 +24,8 @@ test('requiredLabels lists the four labels with a reason each', async () => {
 test('sessionModel and sessionCaps read env with the documented defaults', async () => {
   delete process.env.ONESHOT_MODEL; delete process.env.ONESHOT_MAX_TURNS; delete process.env.ONESHOT_TIMEOUT_MIN; delete process.env.ONESHOT_IDLE_MIN;
   const { sessionModel, sessionCaps } = await import('./config.js');
-  assert.equal(sessionModel(), 'claude-opus-5-5');
-  assert.deepEqual(sessionCaps(), { maxTurns: 600, timeoutMin: 240, idleMin: 15 });
+  assert.equal(sessionModel(), 'claude-fable-5-1');
+  assert.deepEqual(sessionCaps(), { maxTurns: 80, timeoutMin: 240, idleMin: 15 });
   process.env.ONESHOT_MAX_TURNS = '12'; process.env.ONESHOT_IDLE_MIN = '0';
   assert.deepEqual(sessionCaps(), { maxTurns: 12, timeoutMin: 240, idleMin: 0 });
 });
@@ -74,7 +74,71 @@ test('BASE_ENV never forwards an API key and always pins ONESHOT_HOME', async ()
 test('mergeMode reads project.json and ONESHOT_MERGE overrides it', async () => {
   const { mergeMode } = await import('./config.js');
   delete process.env.ONESHOT_MERGE;
-  assert.equal(mergeMode(), 'auto');
-  process.env.ONESHOT_MERGE = 'manual';
   assert.equal(mergeMode(), 'manual');
+  process.env.ONESHOT_MERGE = 'auto';
+  assert.equal(mergeMode(), 'auto');
+  delete process.env.ONESHOT_MERGE;
+});
+
+test('stage agents default to opus; ONESHOT_STAGE_MODEL overrides', async () => {
+  const { stageModel } = await import('./config.js');
+  const saved = process.env.ONESHOT_STAGE_MODEL;
+  delete process.env.ONESHOT_STAGE_MODEL;
+  assert.equal(stageModel(), 'opus');
+  process.env.ONESHOT_STAGE_MODEL = 'sonnet';
+  assert.equal(stageModel(), 'sonnet');
+  if (saved === undefined) delete process.env.ONESHOT_STAGE_MODEL; else process.env.ONESHOT_STAGE_MODEL = saved;
+});
+
+test('project.json carries the agents block: implement map, layers in order, review table', async () => {
+  const { projectConfig } = await import('./config.js');
+  const a = projectConfig().agents;
+  assert.deepEqual(a.implement, { backend: 'backend-agent', frontend: 'frontend-agent' });
+  assert.deepEqual(Object.keys(a.layers), ['backend', 'frontend']);
+  assert.deepEqual(a.layers.frontend, ['frontend/**']);
+  assert.deepEqual(a.review.map((r) => r.agent),
+    ['backend-reviewer-agent', 'frontend-reviewer-agent', 'accessibility-reviewer-agent', 'spec-conformance-agent']);
+  assert.deepEqual(a.review[3]!.paths, ['**']);
+});
+
+test('artifactFiles names every file a run keeps under its artifacts dir', async () => {
+  const { artifactFiles } = await import('./config.js');
+  assert.deepEqual(artifactFiles('/art', 412), {
+    ticket: '/art/412-ticket.md', repro: '/art/412-repro.md', design: '/art/412-design.md', plan: '/art/412-plan.md',
+    cases: '/art/cases.json', verify: '/art/412-verify.md', result: '/art/412-result.json', ledger: '/art/412-handoffs.md',
+  });
+});
+
+test('the agents block is validated when the config loads, and each fault is named', async () => {
+  const { agentsConfig } = await import('./config.js');
+  const good = {
+    implement: { backend: 'backend-agent', frontend: 'frontend-agent' }, layers: { backend: ['apps/**'], frontend: ['frontend/**'] },
+    review: [{ agent: 'backend-reviewer-agent', paths: ['apps/**'] }, { agent: 'spec-conformance-agent', paths: ['**'] }],
+  };
+  assert.deepEqual(agentsConfig(good), good);
+  const fault = (over: Record<string, unknown>): string => {
+    try { agentsConfig({ ...good, ...over }); return 'no fault'; } catch (err) { return (err as Error).message; }
+  };
+  for (const k of ['implement', 'layers', 'review']) {
+    assert.equal(fault({ [k]: undefined }), `config/project.json agents.${k} is required`);
+    assert.equal(fault({ [k]: k === 'review' ? [] : {} }), `config/project.json agents.${k} is required`);
+  }
+  assert.throws(() => agentsConfig(undefined), /^Error: config\/project\.json agents\.implement is required$/);
+  assert.match(fault({ implement: ['backend-agent'] }), /^config\/project\.json agents\.implement must be /);
+  assert.match(fault({ layers: 'apps/**' }), /^config\/project\.json agents\.layers must be /);
+  assert.match(fault({ review: { agent: 'backend-reviewer-agent' } }), /^config\/project\.json agents\.review must be /);
+
+  assert.match(fault({ implement: { backend: 'backend-agent' } }), /^config\/project\.json agents\.implement\.frontend is missing/);
+  assert.match(fault({ implement: { backend: 'backend-agent', frontend: '' } }), /^config\/project\.json agents\.implement\.frontend must be a non-empty string/);
+  assert.match(fault({ implement: { backend: 'backend-agent', frontend: 7 } }), /^config\/project\.json agents\.implement\.frontend must be a non-empty string/);
+  assert.match(fault({ implement: { ...good.implement, docs: null } }), /^config\/project\.json agents\.implement\.docs must be a non-empty string/);
+  for (const patterns of [[], 'apps/**', ['apps/**', 3], ['']]) {
+    assert.match(fault({ layers: { ...good.layers, backend: patterns } }), /^config\/project\.json agents\.layers\.backend must be a non-empty list of path patterns/, JSON.stringify(patterns));
+  }
+  assert.match(fault({ review: [good.review[0], { agent: ' ', paths: ['**'] }] }), /^config\/project\.json agents\.review\[1\]\.agent must be a non-empty string/);
+  assert.match(fault({ review: [{ paths: ['**'] }] }), /^config\/project\.json agents\.review\[0\]\.agent must be a non-empty string/);
+  for (const paths of [undefined, [], '**', [null]]) {
+    assert.match(fault({ review: [{ agent: 'backend-reviewer-agent', paths }] }), /^config\/project\.json agents\.review\[0\]\.paths must be a non-empty list of path patterns/, JSON.stringify(paths));
+  }
+  assert.match(fault({ review: [good.review[0], 'spec-conformance-agent'] }), /^config\/project\.json agents\.review\[1\] must be /);
 });
