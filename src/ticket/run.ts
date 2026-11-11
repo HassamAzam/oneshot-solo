@@ -20,11 +20,11 @@
  * not a comeback: it gets a fresh branch and nothing is carried.
  */
 import {
-  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  PROJECT_TARGET, appPort, artifactDir, artifactFiles, projectConfig, sessionModel, type ArtifactFiles,
+  PROJECT_TARGET, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
 } from '../lib/config.js';
 import { getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
 import {
@@ -39,7 +39,7 @@ import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
-import { digestOf, gitFacts, parseLedger } from './handoffs.js';
+import { runDigest, type DigestSource } from './handoffs.js';
 import { ticketBlock } from './prompt.js';
 import { classify, type Outcome } from './outcome.js';
 import { finish } from './finish.js';
@@ -60,10 +60,9 @@ const LOOKUP_RETRY_MS = 20_000;
 
 /**
  * Everything an attempt needs except which attempt it is and its digest, which
- * is rebuilt per attempt. `earlier` is how the run a comeback carries on from
- * ended; the digest ends with it.
+ * is rebuilt per attempt.
  */
-export type AttemptContext = Omit<SessionInput, 'lap' | 'previousAttempt' | 'digest'> & { earlier?: string };
+export type AttemptContext = Omit<SessionInput, 'lap' | 'previousAttempt' | 'digest'>;
 
 /** What happens around each attempt: the ticket on disk and the digest before it, the telemetry after. */
 export interface AttemptPrep {
@@ -72,18 +71,8 @@ export interface AttemptPrep {
   telemetry(iid: number, lap: number): { orchestrator: OrchestratorUsage; handoffs: HandoffRecord[] };
 }
 
-/** The ledger's artifacts in the order the digest lists them; the ticket file is always there and says nothing. */
-const DIGEST_ARTIFACTS: Array<keyof ArtifactFiles> = ['repro', 'design', 'plan', 'cases', 'verify', 'result', 'ledger'];
-
-function defaultDigest(ctx: AttemptContext): string {
-  const files = artifactFiles(artifactDir(ctx.iid), ctx.iid);
-  const entries = parseLedger(existsSync(files.ledger) ? readFileSync(files.ledger, 'utf8') : '');
-  // digestOf is empty without a handoff; git is not asked for a digest nobody will read.
-  if (entries.length === 0) return '';
-  const base = projectConfig().branches.base;
-  const artifacts = DIGEST_ARTIFACTS.map((k) => files[k]).filter((f) => existsSync(f)).map((f) => basename(f));
-  return digestOf(entries, { artifacts, commits: gitFacts(ctx.worktree, base).commitsSince(`origin/${base}`) }, ctx.earlier);
-}
+const digestSource = (ctx: AttemptContext): DigestSource =>
+  ({ artifactsDir: artifactDir(ctx.iid), iid: ctx.iid, worktree: ctx.worktree, base: projectConfig().branches.base, earlier: ctx.earlier });
 
 const REAL_PREP: AttemptPrep = {
   writeTicket: (ctx) => {
@@ -91,7 +80,7 @@ const REAL_PREP: AttemptPrep = {
     mkdirSync(dir, { recursive: true });
     writeFileSync(artifactFiles(dir, ctx.iid).ticket, `${ticketBlock(ctx.ticket)}\n`);
   },
-  digest: defaultDigest,
+  digest: (ctx) => runDigest(digestSource(ctx)),
   telemetry: (iid, lap) => attemptTelemetry(transcriptPath(iid, lap)),
 };
 
@@ -182,7 +171,6 @@ export async function attemptLoop(
 ): Promise<SessionOutput> {
   let lap = startLap;
   let resume = ctx.resume;
-  const { earlier: _earlier, ...input } = ctx;
   for (;;) {
     recompose(ctx.iid, ctx.worktree);
     safely(ctx.iid, 'write the ticket file', () => prep.writeTicket(ctx), undefined);
@@ -190,7 +178,7 @@ export async function attemptLoop(
     const startedAt = Date.now();
     const resumed = !!resume;
     recordPhase(ctx.iid, { phase: 'ticket', lap, status: 'running', startedAt, model: sessionModel(), resumed });
-    const out = await run({ ...input, lap, resume, previousAttempt: lap > 0, digest });
+    const out = await run({ ...ctx, lap, resume, previousAttempt: lap > 0, digest });
     const endedAt = Date.now();
     const tel = safely(ctx.iid, 'read the attempt\'s telemetry', () => prep.telemetry(ctx.iid, lap), {
       orchestrator: { turns: 0, tokens: zeroTokens(), exact: false, model: '' }, handoffs: [],

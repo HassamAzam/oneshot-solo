@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterFacts, digestOf, gitFacts, handoffHooks, parseLedger, renderEntry, routingLines, type GitFacts, type LedgerEntry } from './handoffs.js';
+import { afterFacts, digestOf, gitFacts, handoffHooks, parseLedger, renderEntry, routingLines, runDigest, type GitFacts, type LedgerEntry } from './handoffs.js';
 
 const e1: LedgerEntry = { n: 1, agent: 'solo-design', description: 'design the change', status: 'completed', startedAt: 1_794_000_000_000, endedAt: 1_794_000_300_000,
   brief: 'Ticket: /art/412-ticket.md\nWrite:  /art/412-design.md', report: 'wrote: /art/412-design.md\nassumed: the cut-off is month end\n\nThe trace starts at apps/payroll/utils.py:88.', facts: '' };
@@ -254,4 +254,31 @@ test('flush with nothing open, and with a ledger that cannot be written, never t
   h.onDispatch('tu1', { subagent_type: 'solo-design', description: 'd', prompt: 'p' });
   h.flush();
   assert.equal(existsSync('/nonexistent-dir/l.md'), false);
+});
+
+test('runDigest reads the ledger, the artifacts on disk and the branch as they stand when it is called', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'solo-git-'));
+  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).toString().trim();
+  git('init', '-q', '-b', 'dev'); writeFileSync(join(repo, 'a.txt'), '1'); git('add', '.'); git('commit', '-q', '-m', 'base');
+  git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  const art = mkdtempSync(join(tmpdir(), 'solo-art-'));
+  const source = { artifactsDir: art, iid: 412, worktree: repo, base: 'dev' };
+  assert.equal(runDigest(source), '', 'no ledger: nothing to say');
+  writeFileSync(join(art, '412-handoffs.md'), '');
+  assert.equal(runDigest(source), '', 'an empty ledger: nothing to say');
+
+  writeFileSync(join(art, '412-handoffs.md'), renderEntry(e1));
+  writeFileSync(join(art, '412-design.md'), 'design');
+  writeFileSync(join(art, '412-ticket.md'), 'ticket');
+  const first = runDigest(source);
+  assert.ok(first.includes('1. solo-design — design the change — completed'));
+  assert.ok(first.includes('On disk: 412-design.md, 412-handoffs.md\nCommits on the branch: none'), 'the ticket file is always there and is not listed');
+
+  writeFileSync(join(repo, 'b.txt'), '2'); git('add', '.'); git('commit', '-q', '-m', 'step 1: add field');
+  writeFileSync(join(art, '412-handoffs.md'), renderEntry(e1) + renderEntry(e2));
+  writeFileSync(join(art, '412-plan.md'), 'plan');
+  const later = runDigest(source);
+  assert.ok(later.includes('2. backend-agent — plan step 1 — completed'));
+  assert.ok(later.includes('On disk: 412-design.md, 412-plan.md, 412-handoffs.md'));
+  assert.match(later, /Commits on the branch: [0-9a-f]{7,} step 1: add field\n/);
 });

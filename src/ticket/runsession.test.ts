@@ -77,3 +77,22 @@ test('a session that ends with every handoff answered adds nothing to the ledger
   const entries = parseLedger(readFileSync(artifactFiles(artifactDir(iid), iid).ledger, 'utf8'));
   assert.deepEqual(entries.map((e) => [e.agent, e.status]), [['solo-design', 'completed']]);
 });
+
+test('the digest handed back after a compaction is rendered from the ledger as it stands then, not from before the attempt', async () => {
+  const iid = 9003;
+  ensureRunDirs(iid);
+  const wt = worktree();
+  let afterCompaction: unknown;
+  await runSessionWith(scripted(async function* stream(hooks) {
+    yield init;
+    await dispatchHook(hooks, 'PreToolUse')({ tool_name: 'Agent', tool_input: { subagent_type: 'solo-design', description: 'design the change', prompt: 'Ticket: x' } }, 'tu1');
+    await dispatchHook(hooks, 'PostToolUse')({ tool_name: 'Agent', tool_response: { status: 'completed', content: [{ type: 'text', text: 'wrote: /art/9003-design.md\nassumed: the cut-off is month end' }] } }, 'tu1');
+    const answer = await hooks.SessionStart![0]!.hooks[0]!({ hook_event_name: 'SessionStart', source: 'compact' });
+    afterCompaction = answer.hookSpecificOutput?.additionalContext;
+    yield { type: 'result', subtype: 'error_max_turns', session_id: SID, num_turns: 1, errors: [] };
+  }), input(iid, wt.path));
+  assert.equal(typeof afterCompaction, 'string', 'a fresh ticket\'s first attempt has no digest of its own, and still answers a compaction');
+  const digest = afterCompaction as string;
+  assert.ok(digest.startsWith('## Handoffs so far\n1. solo-design — design the change — completed\n   wrote: /art/9003-design.md\n   assumed: the cut-off is month end'));
+  assert.ok(digest.includes('On disk: 9003-handoffs.md'));
+});

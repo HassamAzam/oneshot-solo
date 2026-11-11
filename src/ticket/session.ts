@@ -42,7 +42,7 @@ import {
   type OrchestratorResult, type TicketResult,
 } from './types.js';
 import { hooksFor } from './hooks.js';
-import { gitFacts, handoffHooks, type HandoffHooks } from './handoffs.js';
+import { gitFacts, handoffHooks, runDigest, type HandoffHooks } from './handoffs.js';
 import { agentFacts, firstMessage, orchestratorPrompt, stageAgents, type PromptContext } from './prompt.js';
 import { assembleResult } from './result.js';
 import { ORCHESTRATOR, orchestratorTools, roster } from './roster.js';
@@ -54,8 +54,10 @@ export interface SessionInput {
   /** The project's numeric id, when the conductor could ask GitLab for it (resolvedProjectId). */
   projectId?: number;
   previousAttempt: boolean;
-  /** The ledger's digest of an earlier run of this ticket: where a run that comes back starts from. */
+  /** The digest of the ledger as it stood when this attempt started: what the first message carries. */
   digest?: string;
+  /** How the run this one carries on from ended, when the ticket came back; every digest of this run says so. */
+  earlier?: string;
   /**
    * External cancellation, kept from runPhase. An abort through it is the
    * conductor withdrawing the session, which reports `aborted` — never a
@@ -464,7 +466,9 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
   const c = promptContext(input);
   const handoffs = handoffHooks({
     facts: (agentType) => agentFacts(c, agentType),
-    digest: () => input.digest ?? '',
+    // Rendered when it is asked for: after a compaction the session needs the
+    // handoffs it has made in this attempt, which no digest from before it holds.
+    digest: () => runDigest({ artifactsDir: artifactDir(iid), iid, worktree: input.worktree, base: projectConfig().branches.base, earlier: input.earlier }),
     cfg: projectConfig().agents,
     git: gitFacts(input.worktree, projectConfig().branches.base),
     ledgerPath: artifactFiles(artifactDir(iid), iid).ledger,

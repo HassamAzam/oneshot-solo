@@ -14,11 +14,12 @@
  * start a new entry or section when the file is read back.
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 
 import { log } from '../lib/log.js';
 import { stripHandback } from '../lib/transcript.js';
-import type { AgentsConfig } from '../lib/config.js';
+import { artifactFiles, type AgentsConfig, type ArtifactFiles } from '../lib/config.js';
 import { isImplementAgent, reviewersFor } from './roster.js';
 
 /** One dispatch: the brief that went out, the report that came back, and what the conductor added. */
@@ -138,6 +139,29 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
   }
   lines.push('Carry on from here by your rules.');
   return lines.join('\n');
+}
+
+/** The run's artifacts in the order the digest lists them; the ticket file is always there and says nothing. */
+const DIGEST_ARTIFACTS: Array<keyof ArtifactFiles> = ['repro', 'design', 'plan', 'cases', 'verify', 'result', 'ledger'];
+
+/** Where a run's digest is read from, and how an earlier run of the ticket ended when this run carries on from one. */
+export interface DigestSource { artifactsDir: string; iid: number; worktree: string; base: string; earlier?: string }
+
+/**
+ * The digest of a run as its files stand at the moment of the call: the
+ * ledger, the artifacts on disk and the commits on the branch ahead of base.
+ * Read fresh every time, because its two callers ask at different moments —
+ * the run loop before an attempt starts, and a session whose context was
+ * compacted part-way through, which needs the handoffs it has made since.
+ */
+export function runDigest(source: DigestSource): string {
+  const files = artifactFiles(source.artifactsDir, source.iid);
+  const entries = parseLedger(existsSync(files.ledger) ? readFileSync(files.ledger, 'utf8') : '');
+  // digestOf is empty without a handoff; git is not asked for a digest nobody will read.
+  if (entries.length === 0) return '';
+  const artifacts = DIGEST_ARTIFACTS.map((k) => files[k]).filter((f) => existsSync(f)).map((f) => basename(f));
+  const commits = gitFacts(source.worktree, source.base).commitsSince(`origin/${source.base}`);
+  return digestOf(entries, { artifacts, commits }, source.earlier);
 }
 
 /** What git says about the worktree. Every answer is empty when git cannot give it. */
