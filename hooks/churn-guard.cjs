@@ -11,6 +11,12 @@
  * Rule: deny when the target exists with >= MIN_LINES lines and the new
  * content has fewer than KEEP of them. Below MIN_LINES, or for a new file,
  * or for Edit/NotebookEdit, it has no opinion.
+ *
+ * It has no opinion either on a file under the run's artifacts directory
+ * (ONESHOT_ARTIFACTS). Those are the run's own notes — the design, the plan,
+ * the cases — and the agents that write them hold Write and not Edit, so "use
+ * Edit" is advice they cannot take; a note written again after a retry is a
+ * whole-file rewrite by nature, and nothing there is source anyone reviews.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -30,7 +36,9 @@ try {
     const input = data.tool_input || {};
     const file = typeof input.file_path === 'string' ? input.file_path : '';
     const content = typeof input.content === 'string' ? input.content : null;
-    if (file && content !== null && fs.existsSync(file) && fs.statSync(file).isFile()) {
+    const artifacts = process.env.ONESHOT_ARTIFACTS || '';
+    const ownNote = !!file && !!artifacts && C.isInside(file, artifacts);
+    if (file && !ownNote && content !== null && fs.existsSync(file) && fs.statSync(file).isFile()) {
       const before = lines(fs.readFileSync(file, 'utf8'));
       const after = lines(content);
       if (before >= MIN_LINES && after < before * KEEP) {

@@ -820,6 +820,17 @@ expect_allow "Write to a new file"                      churn-guard.cjs "$(churn
 printf 'one\ntwo\nthree\n' > "$CHURN_DIR/small.js"
 expect_allow "Write shrinks a tiny file"                churn-guard.cjs "$(churn_payload "$CHURN_DIR/small.js" 'x')"
 expect_allow "Edit is never judged"                     churn-guard.cjs '{"tool_name":"Edit","tool_input":{"file_path":"'"$CHURN_DIR"'/big.js","old_string":"line 1","new_string":"x"}}'
+# The run's own notes are written by agents that hold Write and not Edit: a design or a plan
+# written again is a whole-file rewrite by nature, so the artifacts directory is not judged.
+CHURN_ART="$ONESHOT_WORKTREE/run-artifacts"; mkdir -p "$CHURN_ART" "$CHURN_ART-other"
+seq 1 100 | sed 's/^/line /' > "$CHURN_ART/0-design.md"
+seq 1 100 | sed 's/^/line /' > "$CHURN_ART-other/0-design.md"
+export ONESHOT_ARTIFACTS="$CHURN_ART"
+expect_allow "Write shrinks a note under the run's artifacts" churn-guard.cjs "$(churn_payload "$CHURN_ART/0-design.md" $'a\nb\nc\n')"
+expect_deny  "the same shrink in the worktree is still denied" churn-guard.cjs "$(churn_payload "$CHURN_DIR/big.js" $'a\nb\nc\n')"
+expect_deny  "a directory that only starts with the artifacts path" churn-guard.cjs "$(churn_payload "$CHURN_ART-other/0-design.md" $'a\nb\nc\n')"
+unset ONESHOT_ARTIFACTS
+expect_deny  "with no artifacts directory named, a note is judged like any file" churn-guard.cjs "$(churn_payload "$CHURN_ART/0-design.md" $'a\nb\nc\n')"
 
 # dispatch_payload <subagent_type> [extra tool_input fields as JSON] [agent_id]
 dispatch_payload() {
@@ -827,13 +838,17 @@ dispatch_payload() {
     printf '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"subagent_type":"%s","description":"d","prompt":"p"%s}%s}' "$1" "$extra" "$inside"
 }
 
-# expect_rewrite <label> <hook> <json> — allowed, made a blocking call, model/effort/name gone, the prompt kept
+# expect_rewrite <label> <hook> <json> — allowed, and what goes out is exactly the agent, its
+# description, its prompt and a blocking call: nothing else the dispatch carried survives.
 expect_rewrite() {
     local out; out="$(run "$2" "$3")"
-    if printf '%s' "$out" | grep -q '"permissionDecision":"allow"' \
-        && printf '%s' "$out" | grep -q '"run_in_background":false' \
-        && printf '%s' "$out" | grep -q '"prompt":"p"' \
-        && ! printf '%s' "$out" | grep -q -E '"(model|effort|name)"'; then
+    if printf '%s' "$out" | "$NODE" -e '
+        const o = JSON.parse(require("fs").readFileSync(0, "utf8")).hookSpecificOutput;
+        const sent = o.updatedInput;
+        const ok = o.permissionDecision === "allow"
+            && Object.keys(sent).sort().join(",") === "description,prompt,run_in_background,subagent_type"
+            && sent.run_in_background === false && sent.prompt === "p" && sent.description === "d";
+        process.exit(ok ? 0 : 1);' 2>/dev/null; then
         green "  PASS  rewrite: $1"; PASS=$((PASS+1))
     else
         red   "  FAIL  should have REWRITTEN: $1"; FAIL=$((FAIL+1))
@@ -846,6 +861,8 @@ export ONESHOT_ROSTER="solo-design,solo-plan,backend-agent"
 expect_rewrite "a roster agent: blocking, overrides dropped" \
                                        handoff-guard.cjs "$(dispatch_payload backend-agent '"model":"opus","effort":"max","name":"x","run_in_background":true')"
 expect_rewrite "a bare roster dispatch is made blocking" handoff-guard.cjs "$(dispatch_payload solo-design)"
+expect_rewrite "a field the guard does not know is not passed on" \
+                                       handoff-guard.cjs "$(dispatch_payload solo-plan '"mode":"plan","max_turns":5,"cwd":"/tmp","resume":"a1","isolation":""')"
 expect_deny  "general-purpose is not on the roster" handoff-guard.cjs "$(dispatch_payload general-purpose)"
 expect_deny  "a composed agent that is not on the roster" handoff-guard.cjs "$(dispatch_payload mr-review-agent)"
 expect_deny  "isolation"               handoff-guard.cjs "$(dispatch_payload backend-agent '"isolation":"worktree"')"
@@ -856,11 +873,11 @@ if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then green "  PAS
 expect_deny  "a dispatch that names no agent" handoff-guard.cjs '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"description":"d","prompt":"p"}}'
 expect_deny  "a payload that makes the guard throw" handoff-guard.cjs 'null'
 BIG_VALUE="$(head -c 200000 /dev/zero | tr '\0' 'x')"
-out="$(run handoff-guard.cjs "$(dispatch_payload backend-agent "\"big\":\"$BIG_VALUE\"")")"
-if printf '%s' "$out" | "$NODE" -e 'const o=JSON.parse(require("fs").readFileSync(0,"utf8")).hookSpecificOutput.updatedInput; process.exit(o.big.length===200000 && o.run_in_background===false ? 0 : 1)' 2>/dev/null; then
-    green "  PASS  rewrite: a 200 KB dispatch comes back whole"; PASS=$((PASS+1))
+out="$(run handoff-guard.cjs "$(printf '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"subagent_type":"backend-agent","description":"d","prompt":"%s"}}' "$BIG_VALUE")")"
+if printf '%s' "$out" | "$NODE" -e 'const o=JSON.parse(require("fs").readFileSync(0,"utf8")).hookSpecificOutput.updatedInput; process.exit(o.prompt.length===200000 && o.run_in_background===false ? 0 : 1)' 2>/dev/null; then
+    green "  PASS  rewrite: a 200 KB brief comes back whole"; PASS=$((PASS+1))
 else
-    red   "  FAIL  should have REWRITTEN: a 200 KB dispatch comes back whole"; FAIL=$((FAIL+1))
+    red   "  FAIL  should have REWRITTEN: a 200 KB brief comes back whole"; FAIL=$((FAIL+1))
 fi
 expect_deny  "a payload with no tool name" handoff-guard.cjs '{"hook_event_name":"PreToolUse"}'
 expect_deny  "an unreadable payload"   handoff-guard.cjs 'not json'

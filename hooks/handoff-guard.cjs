@@ -10,8 +10,10 @@
  *   - Blocking. This CLI runs a dispatch in the background by default, which
  *     ends the orchestrator's turn early and settles the run on a premature
  *     result. Every allowed dispatch is rewritten to run_in_background: false.
- *   - No overrides. model, effort and name are dropped from the input, so an
- *     agent runs as its own definition says, and isolation is refused (and a
+ *   - No overrides. The input that goes out is rebuilt from the three fields a
+ *     dispatch is made of — the agent, its description and its brief — so
+ *     model, effort, name and anything a later CLI adds cannot ride along, and
+ *     an agent runs as its own definition says. isolation is refused (and a
  *     falsy one dropped) because agents work in the leased worktree.
  *
  * Calls from inside an agent (agent_id set) and other tools are not judged.
@@ -27,15 +29,17 @@ const C = require(path.join(__dirname, '_common.cjs'));
 C.bailIfNotOneshot();
 
 const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
-const DROPPED_FIELDS = ['model', 'effort', 'name', 'isolation'];
+const KEPT_FIELDS = ['subagent_type', 'description', 'prompt'];
 
 function readRoster() {
   return (process.env.ONESHOT_ROSTER || '').split(',').map((name) => name.trim()).filter(Boolean);
 }
 
-function withoutOverrides(input) {
-  const rewritten = { ...input, run_in_background: false };
-  for (const field of DROPPED_FIELDS) delete rewritten[field];
+/** The dispatch as it is allowed to go out: the kept fields it carried, as a blocking call. */
+function normalised(input) {
+  const rewritten = {};
+  for (const field of KEPT_FIELDS) if (input[field] !== undefined) rewritten[field] = input[field];
+  rewritten.run_in_background = false;
   return rewritten;
 }
 
@@ -76,7 +80,7 @@ try {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        updatedInput: withoutOverrides(input),
+        updatedInput: normalised(input),
       },
     }), () => process.exit(0));
     return;
