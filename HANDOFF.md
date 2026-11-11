@@ -122,9 +122,9 @@ nothing carried.
 
 ## The first live run
 
-No ticket has run live on the orchestrator yet, so `config/project.json` carries
-`merge.mode: "manual"`: a run stops at `In Review` and does not merge itself. Leave it there
-until one run has been read against the checklist below. Pick a small ticket, then:
+No ticket has run live on the orchestrator yet. `config/project.json` carries
+`merge.mode: "auto"`, so a run whose gate passes merges itself, with no person in between.
+Pick a small ticket for the first one, then read it against the checklist below:
 
 ```sh
 npm run doctor                     # 0 failed, the Orchestrator section all PASS
@@ -150,13 +150,9 @@ Check, on that page and the ticket:
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
       `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
       draft. A problem here is named in the ticket note.
-- [ ] **Merge gate verdict** — under `manual` the gate is still evaluated in full, and the
-      note says what `auto` would have done: "not merged: merge.mode is manual — auto would
-      have merged", or "… — auto would refuse: <the reason>". A refusal names every problem
+- [ ] **Merge gate verdict** — the ticket note says what the gate decided: "Oneshot merged
+      !N", or "Oneshot opened !N — not merged: <the reason>". A refusal names every problem
       the conductor found; read each one against the run.
-
-Set `merge.mode` back to `"auto"` once a first run has been read against this checklist and
-its note reads "auto would have merged". Until then every run stops at `In Review`.
 
 ## If the orchestrator probe fails
 
@@ -205,9 +201,9 @@ the session. A dispatch to it would fail mid-run.
 - **Orchestrator probe:** passed all 15 lines on this desk on 2026-11-11 (CLI 2.1.296), the
   four that exercise the callbacks around a handoff among them. No ticket has run live on
   the orchestrator yet.
-- **`merge.mode` is `"manual"`** in `config/project.json`: a run stops at `In Review` and its
-  note says what `auto` would have done.
+- **`merge.mode` is `"auto"`** in `config/project.json`: a run whose gate passes merges
+  itself.
 - **The first live run** is the ticket number typed into the dashboard, or
   `npm start -- --ticket <small iid>`. Read it against the checklist under *The first live
-  run*, above, before setting `merge.mode` to `"auto"`.
+  run*, above.
 - **Rotate the GitLab token** if the implementation transcripts are ever shared.

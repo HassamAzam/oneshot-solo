@@ -761,6 +761,7 @@ Dated 2026-11-11. What changed against the sections above, and why.
 - **§5.1** — `churn-guard` does not judge a `Write` under the run's artifacts directory. Five of Solo's six agents hold `Write` without `Edit`, so a design or a plan written again after a retry was denied, with advice they could not take.
 - **§4.3, §13** — The rule §13 promises is in the orchestrator's prompt: a report that lacks the lines a rule reads (a plan report with no `step` line) is a failed handoff, dispatched once more with the missing lines named; a second one finishes `blocked`. A fix handoff and a review keep their own rules.
 - **§4.6** — A `blocked` outcome that arrives without a reason is still blocked, with the reason `blocked with no reason given`. Parsed as no outcome at all, a run with an open merge request was classified as done.
+- **§11** — The first live run is not held to `merge.mode: manual`. The project's mode stays `auto`: a run whose gate passes merges itself, and no person stands between a ticket and its merge (operator's decision, 2026-11-11). `ONESHOT_MERGE=manual` still stops one shell's runs at `In Review`.
 
 ## Appendix A — shapes recorded on 2026-11-10 (SDK 0.3.296, CLI 2.1.296)
 
