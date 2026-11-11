@@ -11,7 +11,7 @@ test('projectConfig parses the Solo shape and nothing else', async () => {
   assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
   assert.equal(cfg.labels.entry, 'Loop');
   assert.equal(cfg.labels.inReview, 'In Review');
-  assert.equal(cfg.merge.mode, 'manual');
+  assert.equal(cfg.merge.mode, 'auto');
   assert.deepEqual(cfg.seed.links, ['venv', 'node_modules', 'staticfiles']);
 });
 
@@ -74,9 +74,9 @@ test('BASE_ENV never forwards an API key and always pins ONESHOT_HOME', async ()
 test('mergeMode reads project.json and ONESHOT_MERGE overrides it', async () => {
   const { mergeMode } = await import('./config.js');
   delete process.env.ONESHOT_MERGE;
-  assert.equal(mergeMode(), 'manual');
-  process.env.ONESHOT_MERGE = 'auto';
   assert.equal(mergeMode(), 'auto');
+  process.env.ONESHOT_MERGE = 'manual';
+  assert.equal(mergeMode(), 'manual');
   delete process.env.ONESHOT_MERGE;
 });
 

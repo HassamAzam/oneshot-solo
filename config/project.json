@@ -1,9 +1,9 @@
 {
-  "_comment": "Everything Solo knows about the project that GITLAB_REPO_URL does not say. Labels must exist on the project; doctor checks. `merge.mode` auto = merge when the gate passes (Loop is the consent); manual = stop at In Review, with the ticket note saying what auto would have done. It is manual until a first run has been read against the checklist in HANDOFF.md.",
+  "_comment": "Everything Solo knows about the project that GITLAB_REPO_URL does not say. Labels must exist on the project; doctor checks. `merge.mode` auto = merge when the gate passes (Loop is the consent); manual = stop at In Review, with the ticket note saying what auto would have done.",
   "labels": { "entry": "Loop", "exit": "Merged", "inReview": "In Review", "blocked": "Needs Human" },
   "preserveLabels": ["AI", "Agentic", "Minor", "Major", "No QA", "Design"],
   "branches": { "base": "dev", "protected": ["dev", "stage", "master", "main"], "prefix": "oneshot" },
-  "merge": { "mode": "manual" },
+  "merge": { "mode": "auto" },
   "bugReproduction": true,
   "hookPack": "erp",
   "agents": {

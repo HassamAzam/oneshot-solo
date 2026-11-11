@@ -239,7 +239,7 @@ The app bring-up gets the same allowlisted environment as the session plus `app.
 Anything else stops at `In Review` with every reason in the ticket note. `"manual"` never
 merges, and still evaluates all of it: the note reads `merge.mode is manual — auto would
 have merged`, or `merge.mode is manual — auto would refuse: <the reasons>`.
-`config/project.json` carries `"manual"`; [HANDOFF.md](HANDOFF.md) says when to switch it.
+`config/project.json` carries `"auto"`; `ONESHOT_MERGE` overrides it for one shell.
 
 `cases.json` is a top-level JSON array. Each case is an object with a string `id` and a
 string `title`; `solo-verify` adds `verdict`, exactly one of `pass`, `fail`, `blocked`,
