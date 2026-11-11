@@ -141,17 +141,27 @@ function runGuard(
       return done(guardFailure(label, 'the script is missing'));
     }
 
-    const child = spawn(NODE, [absPath], {
-      env: guardEnv(env),
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    // spawn reports most failures on the child's `error` event, but some it
+    // throws at once (an environment value it will not pass on, say). Thrown
+    // inside this executor that would reject the callback, which is an answer
+    // from nobody: it has to be the same failure as any other guard that could
+    // not run, so that the fail-closed one still denies.
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(NODE, [absPath], {
+        env: guardEnv(env),
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch (err) {
+      return done(guardFailure(label, `it failed to spawn: ${err instanceof Error ? err.message : String(err)}`));
+    }
 
     const killer = setTimeout(() => {
       child.kill('SIGKILL');
       done(guardFailure(label, 'it timed out'));
     }, timeoutMs);
 
-    child.stdout.on('data', (d) => { stdout += String(d); });
+    child.stdout?.on('data', (d) => { stdout += String(d); });
     child.on('error', (err) => {
       clearTimeout(killer);
       done(guardFailure(label, `it failed to spawn: ${err.message}`));
@@ -174,8 +184,8 @@ function runGuard(
     });
 
     try {
-      child.stdin.write(JSON.stringify(input));
-      child.stdin.end();
+      child.stdin?.write(JSON.stringify(input));
+      child.stdin?.end();
     } catch { /* the close handler still resolves */ }
     return undefined;
   });

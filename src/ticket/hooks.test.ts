@@ -196,3 +196,12 @@ test('a guard that times out: the dispatch guard denies, a fail-open guard allow
   handoffs.flush();
   assert.equal(existsSync(ledgerPath), false, 'a dispatch refused because the guard could not run never started');
 });
+
+test('a guard that cannot even be started: the dispatch guard still denies, a fail-open guard still allows', async () => {
+  // Node refuses to spawn with a NUL byte in an environment value, and says so by throwing.
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket', ONESHOT_ROSTER: 'solo-design', ONESHOT_UNSPAWNABLE: 'a\0b' }, { pack: null });
+  const denied = await callbackFor(h, '^(Agent|Task)$')(DISPATCH_INPUT, 'tu1');
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(String(denied.hookSpecificOutput?.permissionDecisionReason), /handoff-guard\.cjs guard could not run \(it failed to spawn: .*\), and it fails closed/);
+  assert.deepEqual(await callbackFor(h, '^Bash$')({ tool_name: 'Bash', tool_input: { command: 'git status' } }), {});
+});
