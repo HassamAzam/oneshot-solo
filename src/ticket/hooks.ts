@@ -36,7 +36,9 @@
  *
  * The in-process callbacks that record and report around a dispatch
  * (HandoffHooks) are not guards and fail open: each is wrapped, logs and
- * answers `{}`.
+ * answers `{}`. The one that notes a dispatch runs inside the dispatch guard's
+ * own callback, after the guard has answered, so it only ever sees a dispatch
+ * the guard let through.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -219,13 +221,52 @@ function inProcess(
   };
 }
 
+const onMainThread = (input: Payload): boolean => !input.agent_id;
+
+/** The dispatch's tool-use id: the callback's own argument, else the one the payload carries. */
+const dispatchId = (input: Payload, toolUseId: string): string => toolUseId || str(input.tool_use_id);
+
+const denies = (out: HookOutput): boolean =>
+  (out.hookSpecificOutput as { permissionDecision?: unknown } | undefined)?.permissionDecision === 'deny';
+
+/**
+ * The dispatch guard and the recorder as ONE callback. The recorder notes a
+ * dispatch only on the main thread and only once the guard has not denied it —
+ * a refused dispatch never ran, and an entry for it would later read as a
+ * handoff that was lost. What it notes is the input the guard rewrote, which
+ * is what actually goes out. The CLI gets the guard's answer unchanged, and a
+ * recorder that throws changes nothing about it.
+ */
+function guardedDispatch(
+  guard: (input: unknown) => Promise<HookOutput>, handoffs: HandoffHooks,
+): (...args: HookArgs) => Promise<HookOutput> {
+  return async (raw, toolUseId) => {
+    const verdict = await guard(raw);
+    try {
+      const input = (raw ?? {}) as Payload;
+      handoffs.noteTranscript(str(input.transcript_path) || undefined);
+      if (onMainThread(input) && !denies(verdict)) {
+        const rewritten = (verdict.hookSpecificOutput as { updatedInput?: unknown } | undefined)?.updatedInput;
+        handoffs.onDispatch(dispatchId(input, str(toolUseId)), (rewritten ?? input.tool_input ?? {}) as Payload);
+      }
+    } catch (err) {
+      log.warn('PreToolUse callback failed', { why: err instanceof Error ? err.message : String(err) });
+    }
+    return verdict;
+  };
+}
+
 /** The callbacks that record and report around a dispatch, keyed by event. */
 function handoffEntries(handoffs: HandoffHooks): Record<string, Entry[]> {
-  const onMainThread = (input: Payload) => !input.agent_id;
   return {
     PostToolUse: [{
       matcher: DISPATCH, timeout: 15,
-      hooks: [inProcess(handoffs, 'PostToolUse', (input, id) => (onMainThread(input) ? handoffs.onReport(id, input.tool_response) : ''))],
+      hooks: [inProcess(handoffs, 'PostToolUse', (input, id) => (onMainThread(input) ? handoffs.onReport(dispatchId(input, id), input.tool_response) : ''))],
+    }],
+    // A dispatch whose tool call errors never reaches PostToolUse; without this it would be in no record at all.
+    PostToolUseFailure: [{
+      matcher: DISPATCH, timeout: 15,
+      hooks: [inProcess(handoffs, 'PostToolUseFailure', (input, id) => (onMainThread(input) ? handoffs.onFailure(dispatchId(input, id), str(input.error)) : ''))],
     }],
     SubagentStart: [{
       timeout: 15,
@@ -256,6 +297,7 @@ export function hooksFor(env: Record<string, string>, opts: { pack?: string | nu
   const pack = opts.pack === undefined ? (projectConfig().hookPack ?? null) : opts.pack;
   const core = (script: string) => async (input: unknown) => runGuard(join(ROOT, 'hooks', script), script, input, env);
   const { handoffs } = opts;
+  const dispatchGuard = core('handoff-guard.cjs');
   const out: Record<string, Entry[]> = {
     PreToolUse: [
       // pause-check first and unmatched: the brake has to see every call.
@@ -263,14 +305,7 @@ export function hooksFor(env: Record<string, string>, opts: { pack?: string | nu
       { matcher: WRITE_TOOLS, hooks: [core('write-scope.cjs')], timeout: 15 },
       { matcher: WRITE, hooks: [core('churn-guard.cjs')], timeout: 15 },
       { matcher: BASH, hooks: [core('git-guard.cjs')], timeout: 20 },
-      {
-        matcher: DISPATCH,
-        hooks: [core('handoff-guard.cjs'), ...(handoffs ? [inProcess(handoffs, 'PreToolUse', (input, id) => {
-          if (input.agent_id) return;
-          handoffs.onDispatch(id, (input.tool_input ?? {}) as Payload);
-        })] : [])],
-        timeout: 15,
-      },
+      { matcher: DISPATCH, hooks: [handoffs ? guardedDispatch(dispatchGuard, handoffs) : dispatchGuard], timeout: 15 },
       { matcher: MR_TOOLS, hooks: [core('mr-gate.cjs')], timeout: 15 },
       { matcher: READ_OR_BASH, hooks: [core('secret-guard.cjs')], timeout: 15 },
     ],

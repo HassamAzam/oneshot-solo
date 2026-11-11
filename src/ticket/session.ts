@@ -441,7 +441,18 @@ export function shouldPark(f: FrameFold): boolean {
   return f.rateLimited || looksLikeUsageLimit(f.limitSignals.join('\n'));
 }
 
-export async function runSession(input: SessionInput): Promise<SessionOutput> {
+/** One attempt, on the installed CLI. */
+export function runSession(input: SessionInput): Promise<SessionOutput> {
+  return runSessionWith(query, input);
+}
+
+/**
+ * One attempt, with the function that starts the session passed in. `start` is
+ * required and comes first so that nothing can reach a real session by leaving
+ * an argument out: a test hands in a scripted stream, and only runSession hands
+ * in the SDK's own `query`.
+ */
+export async function runSessionWith(start: typeof query, input: SessionInput): Promise<SessionOutput> {
   const { iid, lap } = input;
   const caps = sessionCaps();
   const transcript = transcriptPath(iid, lap);
@@ -503,7 +514,7 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
   let loggedHandoffs = 0;
 
   try {
-    const q = query({
+    const q = start({
       prompt: firstMessage(c, input.digest ?? ''),
       options: queryOptions(input, {
         env,
@@ -559,6 +570,10 @@ export async function runSession(input: SessionInput): Promise<SessionOutput> {
     if (forceTimer) clearTimeout(forceTimer);
     input.signal?.removeEventListener('abort', cancel);
   }
+
+  // Whatever ended the stream, a dispatch that never came back goes on record
+  // now: the next session, and the checks on a finished run, read the ledger.
+  handoffs.flush();
 
   // Why the attempt ended, read off the flags rather than off the catch alone:
   // an aborted stream may end quietly instead of throwing.

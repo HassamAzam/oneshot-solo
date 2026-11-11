@@ -208,3 +208,50 @@ test('the facts still reach the orchestrator when the ledger cannot be written',
   h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
   assert.equal(h.onReport('tu1', { status: 'completed', content: [] }), 'git: b2c3d4e step 1: add field\ngit: 2 files changed');
 });
+
+const MOVED = { commitsSince: ['b2c3d4e step 1: add field'], filesChangedSince: 2, changedAgainstBase: ['apps/x/models.py'] };
+const MOVED_FACTS = 'git: b2c3d4e step 1: add field\ngit: 2 files changed\nreviewers: backend-reviewer-agent, spec-conformance-agent';
+
+test('a dispatch whose tool call failed is on record as failed, with the error as its report and what git says', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  let t = 1000;
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath, tee: () => {}, now: () => (t += 1000), git: fakeGit(MOVED) });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  assert.equal(h.onFailure('tu1', 'The agent reached its turn limit\nbefore it reported.'), MOVED_FACTS);
+  assert.deepEqual(parseLedger(readFileSync(ledgerPath, 'utf8')), [{ n: 1, agent: 'backend-agent', description: 'plan step 1', status: 'failed', startedAt: 2000, endedAt: 3000,
+    brief: 'Do: plan step 1', report: 'The agent reached its turn limit\nbefore it reported.', facts: MOVED_FACTS }]);
+  assert.equal(h.onFailure('tu1', 'again'), '', 'a dispatch is recorded once');
+  assert.equal(h.onReport('tu1', { status: 'completed', content: [] }), '');
+  assert.equal(h.onFailure('never-dispatched', 'x'), '');
+  assert.equal(parseLedger(readFileSync(ledgerPath, 'utf8')).length, 1);
+});
+
+test('flush puts every dispatch still open on record as interrupted, in dispatch order, and only once', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath, tee: () => {}, git: fakeGit(MOVED) });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 2', prompt: 'Do: plan step 2' });
+  h.onDispatch('tu2', { subagent_type: 'solo-verify', description: 'run the cases', prompt: 'Do: run every case' });
+  h.onDispatch('tu3', { subagent_type: 'solo-design', description: 'design', prompt: 'brief' });
+  h.onReport('tu3', { status: 'completed', content: [{ type: 'text', text: 'wrote: /art/412-design.md' }] });
+  h.flush();
+  const entries = parseLedger(readFileSync(ledgerPath, 'utf8'));
+  assert.deepEqual(entries.map((e) => [e.n, e.agent, e.status, e.brief, e.report, e.facts]), [
+    [1, 'solo-design', 'completed', 'brief', 'wrote: /art/412-design.md', 'reviewers: backend-reviewer-agent, spec-conformance-agent'],
+    [2, 'backend-agent', 'interrupted', 'Do: plan step 2', '', MOVED_FACTS],
+    [3, 'solo-verify', 'interrupted', 'Do: run every case', '', 'reviewers: backend-reviewer-agent, spec-conformance-agent'],
+  ]);
+  h.flush();
+  assert.equal(h.onReport('tu1', { status: 'completed', content: [{ type: 'text', text: 'late' }] }), '', 'a report that arrives after the flush is not a second entry');
+  assert.equal(parseLedger(readFileSync(ledgerPath, 'utf8')).length, 3);
+  const digest = digestOf(entries, { artifacts: [], commits: [] });
+  assert.ok(digest.includes('2. backend-agent — plan step 2 — interrupted\n   (no routing lines in its report)\n   git: b2c3d4e step 1: add field'));
+});
+
+test('flush with nothing open, and with a ledger that cannot be written, never throws', () => {
+  const none = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath: join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md'), tee: () => {}, git: fakeGit() });
+  none.flush();
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath: '/nonexistent-dir/l.md', tee: () => {}, git: fakeGit() });
+  h.onDispatch('tu1', { subagent_type: 'solo-design', description: 'd', prompt: 'p' });
+  h.flush();
+  assert.equal(existsSync('/nonexistent-dir/l.md'), false);
+});

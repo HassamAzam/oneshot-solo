@@ -199,11 +199,18 @@ export interface HandoffDeps {
 export interface HandoffHooks {
   onDispatch(toolUseId: string, input: Record<string, unknown>): void;
   onReport(toolUseId: string, response: unknown): string;
+  /** The dispatch's tool call errored: it goes on record as `failed`, the error as its report. Answers with its facts. */
+  onFailure(toolUseId: string, error: string): string;
+  /** Every dispatch that never came back goes on record as `interrupted`. Called once, when the session's stream has ended. */
+  flush(): void;
   onAgentStart(agentType: string): string;
   onAgentStop(agentId: string, agentType: string, transcriptPath: string): void;
   onSessionStart(source: string): string;
   noteTranscript(path: string | undefined): void;
 }
+
+const STATUS_FAILED = 'failed';
+const STATUS_INTERRUPTED = 'interrupted';
 
 interface Dispatched { agent: string; implement: boolean; description: string; brief: string; startedAt: number; head: string | undefined }
 
@@ -231,6 +238,12 @@ const nextNumber = (ledgerPath: string): number => {
  * append the handoff to the ledger and hand the facts back to be read with the
  * report. A callback never throws — a failed write or git call is logged and
  * the callback carries on with what it has.
+ *
+ * Every dispatch that started ends up on record, however it ended: `completed`
+ * (or whatever status its response carried) when a report came back, `failed`
+ * when the tool call errored, `interrupted` when the session ended first. An
+ * agent cut off after it committed has still committed, and the session that
+ * picks the run up can only know that from the entry's `git:` lines.
  *
  * One answer is never left empty: when the facts for an implement agent cannot
  * be computed they read `git: no new commit`. The orchestrator moves on from a
@@ -286,6 +299,17 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
       let back = { report: '', status: 'unknown' };
       try { back = reportOf(response); } catch (err) { log.warn('could not read a handoff\'s report', { toolUseId, error: String(err) }); }
       return record(sent, back.status, back.report);
+    },
+    onFailure(toolUseId, error) {
+      const sent = dispatched.get(toolUseId);
+      if (!sent) return '';
+      dispatched.delete(toolUseId);
+      return record(sent, STATUS_FAILED, text(error).trimEnd());
+    },
+    flush() {
+      const open = [...dispatched.values()];
+      dispatched.clear();
+      for (const sent of open) record(sent, STATUS_INTERRUPTED, '');
     },
     onAgentStart(agentType) {
       try { return deps.facts(agentType); } catch (err) { log.warn('could not read agent facts', { agentType, error: String(err) }); return ''; }

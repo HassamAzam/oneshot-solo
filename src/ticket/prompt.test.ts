@@ -140,3 +140,8 @@ test('the orchestrator reads a missing git line as no new commit, and names a re
   assert.ok(p.includes('`git: no new commit`, no `git:` line at all, or a `could not:` line, is a failed handoff'));
   assert.ok(p.includes('`<agent>: review did not complete`'), 'the open line for an incomplete review names its agent');
 });
+
+test('a handoff is dispatched again unless its report, or for an implement step its git lines, shows it finished', () => {
+  const p = orchestratorPrompt(ctx);
+  assert.ok(p.includes('is dispatched again unless its report — or, for an implement step, its `git:` lines — shows it finished'));
+});

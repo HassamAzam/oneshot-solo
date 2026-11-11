@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../lib/test-project-env.js';
 import { failsClosed, hooksFor, guardEnv, packManifest } from './hooks.js';
+import { handoffHooks, parseLedger } from './handoffs.js';
 
 test('guardEnv forwards only PATH, HOME, CONTEXT_REPO and ONESHOT_*, never the two ONESHOT_ credentials', () => {
   // guardEnv overlays the conductor's own process.env, and config.ts loads this
@@ -79,30 +80,73 @@ test('only handoff-guard fails closed', () => {
   for (const g of ['git-guard.cjs', 'write-scope.cjs', 'mr-gate.cjs', 'pause-check.cjs']) assert.equal(failsClosed(g), false, g);
 });
 
-test('with handoffs: each callback answers in its event\'s shape and notes the transcript path', async () => {
+test('with handoffs: each callback answers in its event\'s shape and notes the transcript path', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'oneshot-hooks-test-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const calls: string[] = [];
   const handoffs = {
-    onDispatch: (id: string, input: Record<string, unknown>) => { calls.push(`dispatch ${id} ${String(input.subagent_type)}`); },
+    onDispatch: (id: string, input: Record<string, unknown>) => { calls.push(`dispatch ${id} ${String(input.subagent_type)} background=${String(input.run_in_background)} model=${String(input.model)}`); },
     onReport: (id: string) => (id === 'tu1' ? 'git: no new commit' : ''),
+    onFailure: (id: string, error: string) => (id === 'tu1' ? `git: no new commit after "${error}"` : ''),
+    flush: () => {},
     onAgentStart: (a: string) => `FACTS ${a}`,
     onAgentStop: (id: string, a: string, p: string) => { calls.push(`stop ${id} ${a} ${p}`); },
     onSessionStart: (s: string) => (s === 'compact' ? 'DIGEST' : ''),
     noteTranscript: (p: string | undefined) => { if (p) calls.push(`note ${p}`); },
   };
-  type Cb2 = (input: Record<string, unknown>, toolUseId?: string) => Promise<Record<string, Record<string, string> | undefined>>;
-  const h = hooksFor({ ONESHOT_PHASE: 'ticket' }, { pack: null, handoffs }) as Record<string, Array<{ matcher?: string; hooks: Cb2[] }>>;
+  type Cb2 = (input: Record<string, unknown>, toolUseId?: string) => Promise<Record<string, Record<string, unknown> | undefined>>;
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket', ONESHOT_HOME: home, ONESHOT_ROSTER: 'solo-design' }, { pack: null, handoffs }) as Record<string, Array<{ matcher?: string; hooks: Cb2[] }>>;
 
   const pre = h.PreToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks;
-  assert.equal(pre.length, 2);                                          // the guard, then the recorder
-  await pre[1]!({ tool_name: 'Agent', tool_input: { subagent_type: 'solo-design' }, transcript_path: '/p/main.jsonl' }, 'tu1');
-  await pre[1]!({ tool_name: 'Agent', tool_input: { subagent_type: 'Explore' }, agent_id: 'a9' }, 'tu9');           // inside an agent: not recorded
+  assert.equal(pre.length, 1);                                          // the guard and the recorder are one callback
+  const allowed = await pre[0]!({ tool_name: 'Agent', tool_input: { subagent_type: 'solo-design', description: 'd', prompt: 'p', model: 'opus' }, transcript_path: '/p/main.jsonl' }, 'tu1');
+  assert.equal(allowed.hookSpecificOutput?.permissionDecision, 'allow');   // the CLI gets the guard's own answer, rewrite included
+  assert.deepEqual(allowed.hookSpecificOutput?.updatedInput, { subagent_type: 'solo-design', description: 'd', prompt: 'p', run_in_background: false });
+  assert.deepEqual(await pre[0]!({ tool_name: 'Agent', tool_input: { subagent_type: 'Explore' }, agent_id: 'a9' }, 'tu9'), {});   // inside an agent: not judged, not recorded
+  const refused = await pre[0]!({ tool_name: 'Agent', tool_input: { subagent_type: 'general-purpose', description: 'd', prompt: 'p' } }, 'tu8');
+  assert.equal(refused.hookSpecificOutput?.permissionDecision, 'deny');                                              // refused: not recorded
   const post = h.PostToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
   assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {} }, 'tu1'), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'git: no new commit' } });
   assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {} }, 'tu2'), {});
   assert.deepEqual(await post({ tool_name: 'Agent', tool_response: {}, agent_id: 'a9' }, 'tu9'), {});
+  const failed = h.PostToolUseFailure!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+  assert.deepEqual(await failed({ tool_name: 'Agent', tool_use_id: 'tu1', error: 'turn limit' }, 'tu1'),
+    { hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'git: no new commit after "turn limit"' } });
+  assert.deepEqual(await failed({ tool_name: 'Agent', tool_use_id: 'tu1', error: 'turn limit' }), { hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'git: no new commit after "turn limit"' } },
+    'the id is read from the payload when the callback is not handed one');
+  assert.deepEqual(await failed({ tool_name: 'Agent', error: 'boom', agent_id: 'a9' }, 'tu1'), {});
   assert.deepEqual(await h.SubagentStart![0]!.hooks[0]!({ agent_id: 'a1', agent_type: 'solo-plan' }), { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: 'FACTS solo-plan' } });
   await h.SubagentStop![0]!.hooks[0]!({ agent_id: 'a1', agent_type: 'solo-plan', agent_transcript_path: '/p/subagents/agent-a1.jsonl' });
   assert.deepEqual(await h.SessionStart![0]!.hooks[0]!({ source: 'compact' }), { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'DIGEST' } });
   assert.deepEqual(await h.SessionStart![0]!.hooks[0]!({ source: 'startup' }), {});
-  assert.deepEqual(calls, ['note /p/main.jsonl', 'dispatch tu1 solo-design', 'stop a1 solo-plan /p/subagents/agent-a1.jsonl']);
+  assert.deepEqual(calls, ['note /p/main.jsonl', 'dispatch tu1 solo-design background=false model=undefined', 'stop a1 solo-plan /p/subagents/agent-a1.jsonl']);
+});
+
+test('a dispatch the guard refuses is never on record; one it lets through is', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'oneshot-hooks-test-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const ledgerPath = join(home, '412-handoffs.md');
+  const cfg = { implement: { backend: 'backend-agent' }, layers: { backend: ['apps/**'] }, review: [{ agent: 'spec-conformance-agent', paths: ['**'] }] };
+  const git = { head: () => 'aaa1111', commitsSince: () => [], filesChangedSince: () => 0, changedAgainstBase: () => [] };
+  const handoffs = handoffHooks({ facts: () => '', digest: () => '', cfg, git, ledgerPath, tee: () => {} });
+  type Cb2 = (input: Record<string, unknown>, toolUseId?: string) => Promise<Record<string, Record<string, unknown> | undefined>>;
+  const h = hooksFor({ ONESHOT_PHASE: 'ticket', ONESHOT_HOME: home, ONESHOT_ROSTER: 'solo-design,backend-agent' }, { pack: null, handoffs }) as Record<string, Array<{ matcher?: string; hooks: Cb2[] }>>;
+  const pre = h.PreToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+  const post = h.PostToolUse!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+  const failed = h.PostToolUseFailure!.find((m) => m.matcher === '^(Agent|Task)$')!.hooks[0]!;
+
+  const refused = await pre({ tool_name: 'Agent', tool_input: { subagent_type: 'general-purpose', description: 'stray', prompt: 'x' } }, 'tu1');
+  assert.equal(refused.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.deepEqual(await failed({ tool_name: 'Agent', tool_use_id: 'tu1', error: 'denied by the guard' }, 'tu1'), {});
+  assert.deepEqual(await post({ tool_name: 'Agent', tool_response: { status: 'completed', content: [] } }, 'tu1'), {});
+  handoffs.flush();
+  assert.equal(existsSync(ledgerPath), false, 'nothing was written for the refused dispatch');
+
+  await pre({ tool_name: 'Agent', tool_input: { subagent_type: 'solo-design', description: 'design the change', prompt: 'Ticket: /art/412-ticket.md' } }, 'tu2');
+  await post({ tool_name: 'Agent', tool_response: { status: 'completed', content: [{ type: 'text', text: 'wrote: /art/412-design.md' }] } }, 'tu2');
+  await pre({ tool_name: 'Agent', tool_input: { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' } }, 'tu3');
+  assert.deepEqual(await failed({ tool_name: 'Agent', tool_use_id: 'tu3', error: 'the agent could not be started' }, 'tu3'),
+    { hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: 'git: no new commit' } });
+  assert.deepEqual(parseLedger(readFileSync(ledgerPath, 'utf8')).map((e) => [e.n, e.agent, e.status, e.report]),
+    [[1, 'solo-design', 'completed', 'wrote: /art/412-design.md'], [2, 'backend-agent', 'failed', 'the agent could not be started']]);
 });
