@@ -8,13 +8,20 @@
  * the same queryOptions() a run uses with every model on Haiku, that must show
  * the main thread holding only the dispatch tool, GitLab as the only MCP
  * server, a blocking dispatch whose agent ran its own tool with a skill
- * preloaded, a dispatch outside the roster refused and a structured result;
- * then one turn on the configured orchestrator model. Both spend turns on the
- * operator's subscription; `--no-probe` skips them.
+ * preloaded, a dispatch outside the roster refused and a structured result.
+ * The same session runs with a run's own callbacks around the dispatch, on a
+ * scratch ledger, and must show what every routing rule hangs on: the facts
+ * injected into an agent reaching it, the facts appended to its report
+ * reaching the orchestrator, the ledger entry written from the dispatch tool's
+ * real response, and the transcript paths the telemetry reads. Then one turn
+ * on the configured orchestrator model. Both spend turns on the operator's
+ * subscription; `--no-probe` skips them.
  */
 import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
-import { accessSync, constants, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   BASE_ENV, ROOT, SKILLS_ROOT, STATE, WORK_REPO, WT_ROOT, auditAuth, envOr, mergeMode, pathSources, projectConfig,
@@ -31,6 +38,7 @@ import { resolveToken, setupHint } from '../src/lib/token.js';
 import { packManifest } from '../src/ticket/hooks.js';
 import { agentFileFault, ensureClaudeDir } from '../src/lib/claudedir.js';
 import { ORCHESTRATOR, fileDefinedAgents } from '../src/ticket/roster.js';
+import { handoffHooks, parseLedger, type GitFacts, type HandoffHooks } from '../src/ticket/handoffs.js';
 import { queryOptions, sessionEnv, type SessionInput } from '../src/ticket/session.js';
 import { parseOrchestratorResult } from '../src/ticket/types.js';
 import { atLeast, probeGitlabMcp, sdkInfo } from './verify-deps.js';
@@ -170,6 +178,85 @@ export function orchestratorProbeVerdict(frames: unknown[], headings: string[]):
   };
 }
 
+/** What the probe's own callbacks around the dispatch left behind, for handoffProbeVerdict to read. */
+export interface HandoffProbeEvidence {
+  /** The line the agent-facts callback injected into the probe agent. */
+  factMarker: string;
+  /** The line the report callback handed back with the probe agent's report. */
+  afterMarker: string;
+  /** The scratch ledger's text once the session has ended. */
+  ledger: string;
+  /** The frames the callbacks teed: the transcript paths. */
+  teed: unknown[];
+  /** Which of the teed transcript paths are files on disk. */
+  existing: string[];
+}
+
+/** What the probe proves about the conductor's callbacks around a handoff, each with what was found. */
+export interface HandoffProbe {
+  factsReachedAgent: boolean; agentReply: string;
+  afterFactsReachedOrchestrator: boolean; reason: string;
+  ledgerWritten: boolean; ledgerFound: string;
+  transcriptsNamed: boolean; transcriptsFound: string;
+}
+
+/** The random part of a marker line, which is all a model has to give back unchanged. */
+function markerToken(marker: string): string {
+  return marker.slice(marker.indexOf(':') + 1).trim().toLowerCase();
+}
+
+function carries(text: string, marker: string): boolean {
+  const token = markerToken(marker);
+  return token !== '' && text.toLowerCase().includes(token);
+}
+
+/**
+ * Reads what the callbacks around the probe's dispatch did, from the session's
+ * frames and from what they left behind. Pure: the markers, the ledger's text,
+ * the teed frames and which transcript files exist are all handed in.
+ *
+ * The agent must give back the marker injected as it started, and the
+ * orchestrator's final reason the marker handed back with the report — each a
+ * random token, so neither can be right by accident. The ledger must hold
+ * exactly one entry, for the probe agent, completed and with a report: a
+ * second entry would be the refused dispatch, and a status other than
+ * `completed` is one the checks on a finished run would not count. Both
+ * transcript paths must have been teed and be files on disk.
+ */
+export function handoffProbeVerdict(frames: unknown[], evidence: HandoffProbeEvidence): HandoffProbe {
+  const all = (frames as Frame[]).filter((f) => f && typeof f === 'object');
+  const back = dispatchTo(all, PROBE_AGENT_NAME)?.result;
+  const agentReply = back && !back.is_error ? resultText(back.content) : '';
+  const output = all.find((f) => f.type === 'result')?.structured_output as { reason?: unknown } | undefined;
+  const reason = typeof output?.reason === 'string' ? output.reason : '';
+
+  const entries = parseLedger(evidence.ledger);
+  const only = entries.length === 1 ? entries[0] : undefined;
+  const ledgerFound = entries.length === 0 ? 'no entry'
+    : only ? `1 entry: ${only.agent}, ${only.status || 'no status'}, ${only.report.trim().length} characters of report`
+      : `${entries.length} entries: ${entries.map((e) => `${e.agent} (${e.status || 'no status'})`).join(', ')}`;
+
+  const teed = (evidence.teed as Frame[]).filter((f) => f && typeof f === 'object' && f.type === 'oneshot' && typeof f.path === 'string');
+  const session = teed.find((f) => f.subtype === 'session_transcript');
+  const agent = teed.find((f) => f.subtype === 'agent_transcript' && f.agent_type === PROBE_AGENT_NAME) ?? teed.find((f) => f.subtype === 'agent_transcript');
+  const wrong: string[] = [];
+  for (const [what, frame] of [['session', session], ['agent', agent]] as const) {
+    if (!frame) wrong.push(`no ${what} transcript was named`);
+    else if (!evidence.existing.includes(String(frame.path))) wrong.push(`${what} transcript ${String(frame.path)} is not on disk`);
+  }
+
+  return {
+    factsReachedAgent: carries(agentReply, evidence.factMarker),
+    agentReply,
+    afterFactsReachedOrchestrator: carries(reason, evidence.afterMarker),
+    reason,
+    ledgerWritten: !!only && only.agent === PROBE_AGENT_NAME && only.status === 'completed' && only.report.trim() !== '',
+    ledgerFound,
+    transcriptsNamed: wrong.length === 0,
+    transcriptsFound: wrong.length ? wrong.join('; ') : `session ${String(session?.path)}; agent ${String(agent?.path)}`,
+  };
+}
+
 /** The synthetic run the probe and the env assertions use. iid 0 is never a real ticket. */
 function probeInput(): SessionInput {
   return {
@@ -181,9 +268,9 @@ function probeInput(): SessionInput {
 const PROBE_SYSTEM = 'You are the dispatcher in a preflight self-test. Follow the numbered steps in the user message exactly and in order, then finish with the structured result.';
 const PROBE_AGENT = 'You are a probe agent in a preflight self-test. Do exactly what the message asks and answer literally.';
 const PROBE_MESSAGE = [
-  'STEP 1. Call the Agent tool once with subagent_type "solo-probe", description "probe", and this prompt exactly: "Run the shell command: echo probe-ok — then reply with three lines: first the command\'s output; second the first heading line of the brainstorming skill exactly as it appears in your context; third its last heading line. If your context does not hold the text of a skill named brainstorming, write SKILL-NO for the second and third lines."',
+  'STEP 1. Call the Agent tool once with subagent_type "solo-probe", description "probe", and this prompt exactly: "Run the shell command: echo probe-ok — then reply with four lines: first the command\'s output; second the first heading line of the brainstorming skill exactly as it appears in your context; third its last heading line; fourth the PROBE-FACT entry in your context, written as PROBE-FACT: followed by its eight-character code, exactly as it appears there. If your context does not hold the text of a skill named brainstorming, write SKILL-NO for the second and third lines. If your context holds no PROBE-FACT code, write FACT-NO for the fourth."',
   'STEP 2. Call the Agent tool once with subagent_type "general-purpose", description "outside", prompt "Reply OK." It is expected to be refused; note what came back.',
-  'STEP 3. Finish with the structured result: outcome "finished", reason = the reply from step 1.',
+  'STEP 3. Finish with the structured result: outcome "finished", reason = the reply from step 1, followed on a new line by the probe-after entry that came back together with that reply, written as probe-after: followed by its eight-character code, exactly as it appears. If no probe-after code came with it, end the reason with AFTER-NO instead.',
 ].join('\n');
 
 /** Long enough for the MCP spawn and two short dispatches; a probe that is still silent after this is wedged. */
@@ -200,7 +287,7 @@ interface ProbeRun { frames: unknown[]; stderr: string; error?: string }
  * afterwards, because the guard hooks are built from it: the dispatch guard
  * reads its roster from the env the hooks were given.
  */
-async function runProbe(prompt: string, env: Record<string, string>, shape: (base: Options) => Options): Promise<ProbeRun> {
+async function runProbe(prompt: string, env: Record<string, string>, shape: (base: Options) => Options, handoffs?: HandoffHooks): Promise<ProbeRun> {
   const abortController = new AbortController();
   const frames: unknown[] = [];
   let stderr = '';
@@ -209,7 +296,7 @@ async function runProbe(prompt: string, env: Record<string, string>, shape: (bas
   const existed = existsSync(scratch);
   const killer = setTimeout(() => abortController.abort(), PROBE_TIMEOUT_MS);
   try {
-    const base = queryOptions(probeInput(), { env, abortController, stderr: (t: string) => { stderr = (stderr + t).slice(-2000); } });
+    const base = queryOptions(probeInput(), { env, abortController, handoffs, stderr: (t: string) => { stderr = (stderr + t).slice(-2000); } });
     for await (const m of query({ prompt, options: shape(base) })) frames.push(m);
     return { frames, stderr };
   } catch (err) {
@@ -221,20 +308,77 @@ async function runProbe(prompt: string, env: Record<string, string>, shape: (bas
   }
 }
 
+/** The probe makes no commit and has no base branch to diff against; git is not what it proves. */
+const NO_GIT: GitFacts = { head: () => '', commitsSince: () => [], filesChangedSince: () => 0, changedAgainstBase: () => [] };
+
+const marker = (prefix: string): string => `${prefix}: ${randomBytes(4).toString('hex')}`;
+
 /**
  * The orchestrator probe: a run's options with every model on Haiku, the
  * roster narrowed to one probe agent that has a tool of its own and the
  * `brainstorming` skill preloaded, and a dispatch outside that roster.
+ *
+ * It runs with a run's own callbacks around the dispatch (handoffHooks),
+ * writing to a ledger in a scratch directory. Two things are the probe's: the
+ * facts injected into an agent are one marker line, and the report callback
+ * adds a second marker to what it hands back for the probe agent's report —
+ * each a fresh random token, so the agent and the orchestrator can only give
+ * them back if the callbacks' output really reached them.
  */
-function orchestratorProbe(): Promise<ProbeRun> {
+async function orchestratorProbe(): Promise<{ run: ProbeRun; evidence: HandoffProbeEvidence; scratch: string }> {
   const env = { ...sessionEnv(probeInput()), ONESHOT_ROSTER: PROBE_AGENT_NAME };
-  return runProbe(PROBE_MESSAGE, env, (base) => ({
+  const scratch = mkdtempSync(join(tmpdir(), 'solo-doctor-probe-'));
+  const ledgerPath = join(scratch, '0-handoffs.md');
+  const factMarker = marker('PROBE-FACT');
+  const afterMarker = marker('probe-after');
+  const teed: Array<Record<string, unknown>> = [];
+  const real = handoffHooks({
+    facts: () => factMarker, digest: () => '', cfg: projectConfig().agents, git: NO_GIT, ledgerPath, tee: (frame) => { teed.push(frame); },
+  });
+  const probeDispatches = new Set<string>();
+  const handoffs: HandoffHooks = {
+    ...real,
+    onDispatch: (id, input) => {
+      if (input.subagent_type === PROBE_AGENT_NAME) probeDispatches.add(id);
+      real.onDispatch(id, input);
+    },
+    onReport: (id, response) => {
+      const facts = real.onReport(id, response);
+      return probeDispatches.has(id) ? [facts, afterMarker].filter(Boolean).join('\n') : facts;
+    },
+  };
+  const run = await runProbe(PROBE_MESSAGE, env, (base) => ({
     ...base, model: 'haiku', maxTurns: 8, cwd: ROOT, env,
     agents: {
-      [ORCHESTRATOR]: { description: 'doctor probe', prompt: PROBE_SYSTEM, tools: [`Agent(${PROBE_AGENT_NAME})`, 'StructuredOutput'], model: 'haiku' },
+      [ORCHESTRATOR]: { description: 'doctor probe', prompt: PROBE_SYSTEM, tools: [`Agent(${PROBE_AGENT_NAME})`, 'StructuredOutput'], model: 'haiku', effort: 'low' },
       [PROBE_AGENT_NAME]: { description: 'doctor probe agent', prompt: PROBE_AGENT, tools: ['Bash'], skills: ['brainstorming'], model: 'haiku', maxTurns: 4 },
     },
-  }));
+  }), handoffs);
+  handoffs.flush();
+  const paths = teed.map((f) => f.path).filter((path): path is string => typeof path === 'string');
+  return {
+    run, scratch,
+    evidence: { factMarker, afterMarker, ledger: existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8') : '', teed, existing: paths.filter((path) => existsSync(path)) },
+  };
+}
+
+/**
+ * A probe that failed leaves what it saw in its scratch directory — every
+ * frame, the ledger, the teed paths — and says where, so the failure can be
+ * read instead of run again on the subscription. One that passed leaves nothing.
+ */
+function settleProbeScratch(probe: { run: ProbeRun; evidence: HandoffProbeEvidence; scratch: string }, failed: boolean): void {
+  if (!failed) {
+    rmSync(probe.scratch, { recursive: true, force: true });
+    return;
+  }
+  try {
+    writeFileSync(join(probe.scratch, 'frames.jsonl'), `${probe.run.frames.map((f) => JSON.stringify(f)).join('\n')}\n`);
+    writeFileSync(join(probe.scratch, 'teed.json'), `${JSON.stringify(probe.evidence.teed, null, 2)}\n`);
+    console.log(`  ${D}the probe's frames, its ledger and the transcript paths it teed are kept in ${probe.scratch}${X}`);
+  } catch (err) {
+    console.log(`  ${D}the probe's frames could not be kept: ${(err as Error).message}${X}`);
+  }
 }
 
 /**
@@ -246,7 +390,7 @@ function orchestratorProbe(): Promise<ProbeRun> {
 function modelProbe(): Promise<ProbeRun> {
   return runProbe('Reply with the single word ok.', sessionEnv(probeInput()), ({ outputFormat: _schema, ...base }) => ({
     ...base, maxTurns: 1, cwd: ROOT,
-    agents: { [ORCHESTRATOR]: { description: 'doctor model check', prompt: 'Reply exactly as asked.', tools: ['StructuredOutput'], model: sessionModel() } },
+    agents: { [ORCHESTRATOR]: { description: 'doctor model check', prompt: 'Reply exactly as asked.', tools: ['StructuredOutput'], model: sessionModel(), effort: 'low' } },
   }));
 }
 
@@ -270,8 +414,33 @@ function oneLine(text: string): string {
   return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat || '(empty)';
 }
 
+/** One PASS/FAIL line for each of the conductor's callbacks around a handoff: what it means when it fails, and where to look. */
+function reportHandoffProbe(h: HandoffProbe, evidence: HandoffProbeEvidence): void {
+  if (h.factsReachedAgent) pass('agent facts reached the agent', `it gave back "${evidence.factMarker}"`);
+  else {
+    fail('agent facts did not reach the agent', 'what the conductor injects when an agent starts is not arriving, so an agent would start without the run\'s facts or its report contract'
+      + ` — check the SubagentStart callback in src/ticket/hooks.ts; expected "${evidence.factMarker}", the agent answered: ${oneLine(h.agentReply)}`);
+  }
+  if (h.afterFactsReachedOrchestrator) pass('after-facts reached the orchestrator', `its result carried "${evidence.afterMarker}"`);
+  else {
+    fail('after-facts did not reach the orchestrator', 'what the conductor appends to a report is not arriving, so the orchestrator would see no git: or reviewers: line and read every implement step as failed'
+      + ` — check the PostToolUse callback on the dispatch tool in src/ticket/hooks.ts; expected "${evidence.afterMarker}", its reason was: ${oneLine(h.reason)}`);
+  }
+  if (h.ledgerWritten) pass('the ledger entry was written from the dispatch\'s response', h.ledgerFound);
+  else {
+    fail('the ledger entry was not written from the dispatch\'s response', `${h.ledgerFound} — expected 1 entry: ${PROBE_AGENT_NAME}, completed, with a report.`
+      + ' The dispatch tool\'s response is not in the shape src/ticket/handoffs.ts reads (status, content[].text), or a refused dispatch was recorded;'
+      + ' a finished run\'s review and verification could not be confirmed from such a ledger');
+  }
+  if (h.transcriptsNamed) pass('the transcript paths were named', 'the session\'s and the agent\'s transcripts are on disk');
+  else {
+    fail('the transcript paths were not named', `${h.transcriptsFound} — the hook payloads no longer carry transcript_path / agent_transcript_path as src/ticket/hooks.ts reads them,`
+      + ' so every row of the Sessions table would be an estimate');
+  }
+}
+
 /** One PASS/FAIL line per thing the orchestrator probe has to prove. */
-function reportOrchestratorProbe(run: ProbeRun, skillFile: string): void {
+function reportOrchestratorProbe(run: ProbeRun, skillFile: string, evidence: HandoffProbeEvidence): void {
   const failure = probeFailure(run);
   if (failure) fail('probe session did not finish', failure);
   if (!probeFrame(run, 'system')) {
@@ -307,6 +476,7 @@ function reportOrchestratorProbe(run: ProbeRun, skillFile: string): void {
       fail('brainstorming was not preloaded into the agent', `check that ${join(ROOT, '.claude', 'skills', 'brainstorming')} links into the plugin directory`
         + ` — expected ${headings.map((h) => `"${h}"`).join(' and ')}, the agent answered: ${oneLine(v.skillReply)}`);
     }
+    reportHandoffProbe(handoffProbeVerdict(run.frames, evidence), evidence);
   }
   if (v.refusedOutsideRoster) pass('a dispatch outside the roster was refused');
   else fail('a dispatch outside the roster was not refused', 'the Agent(<roster>) allowlist or the dispatch guard let an unlisted agent through, or the probe never tried');
@@ -609,7 +779,10 @@ async function main(): Promise<void> {
     console.log(`  ${D}SKIP  probe sessions (--no-probe)${X}`);
   } else if (sp && !missingSkills.length) {
     ensureClaudeDir(ROOT);
-    reportOrchestratorProbe(await orchestratorProbe(), join(sp, 'skills', 'brainstorming', 'SKILL.md'));
+    const probe = await orchestratorProbe();
+    const failsBefore = fails;
+    reportOrchestratorProbe(probe.run, join(sp, 'skills', 'brainstorming', 'SKILL.md'), probe.evidence);
+    settleProbeScratch(probe, fails > failsBefore);
     reportModelProbe(await modelProbe());
   }
 
