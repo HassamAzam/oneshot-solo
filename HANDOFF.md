@@ -88,9 +88,13 @@ The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — n
 | `parked after a subscription usage limit until …` in the log; `state/PAUSE-QUOTA` | the subscription hit its limit; the run ended `aborted` | nothing. It clears at the reset time and the ticket resumes from its journal on the next tick |
 | `GitLab unreachable — network breaker OPEN`, then `tick  holding — network …` in the log; `state/PAUSE-NETWORK` | GitLab unreachable — almost always the VPN | reconnect. The breaker probes with backoff and resumes by itself |
 
-Your own brakes: `touch state/PAUSE` (stops claiming; a running session may only read and
-then summarises; `rm state/PAUSE` to resume) and Ctrl-C (once: the session is withdrawn and
-ends `aborted`, resumable with `--ticket`; twice: exit now, resumed on the next boot).
+Your own brakes: `touch state/PAUSE` and Ctrl-C. A pause stops claiming, and in a run in
+flight it denies every tool with side effects: the agent at work reports that it could not
+go on, the orchestrator tries it once more and then finishes `blocked`, and the ticket lands
+on `Needs Human`. `rm state/PAUSE` lets the conductor claim again but does not restart that
+run; send the ticket back to `Loop` and it carries on from its ledger. Ctrl-C once withdraws
+the session, which ends `aborted` and is resumable with `--ticket`; twice exits now, and the
+run is resumed on the next boot.
 `npm run reap` removes worktrees whose MR merged.
 
 ## Sending a ticket back
@@ -128,8 +132,9 @@ Check, on that page and the ticket:
 - [ ] **One commit per plan step** — one `step <n>:` commit per implement handoff, visible
       as `git:` lines in the ledger (`<iid>-handoffs.md`, linked from the page).
 - [ ] **Reviewers dispatched together** — the review rows start within the same second.
-- [ ] **Guard denials 0** — the header count. A denial is a dispatch the guard refused;
-      read the ledger for what the orchestrator tried.
+- [ ] **Guard denials 0** — the header count. A denial is a dispatch the guard refused.
+      A refused dispatch never started, so it is not in the ledger: open the attempt's
+      transcript on the run page and read the refused `Agent` call and the guard's reason.
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
       `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
       draft. A problem here is named in the ticket note.

@@ -244,10 +244,15 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
 
 ## Stopping and resuming
 
-- **`touch state/PAUSE`** stops claiming, and inside a running session `pause-check`
-  denies every tool with side effects while reads still work, so the session writes up
-  where it got to. `rm state/PAUSE` to carry on. `PAUSE-QUOTA` (a subscription usage limit;
-  clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are the conductor's own.
+- **`touch state/PAUSE`** stops claiming. In a run already in flight, `pause-check` denies
+  every tool with side effects, in the agents as everywhere, while reads still work. The
+  agent that was working reports that it could not go on; the orchestrator dispatches it
+  once more and, with the pause still on, finishes `blocked`, so the ticket lands on
+  `Needs Human` with that line as the reason. `rm state/PAUSE` lets the conductor claim
+  again; it does not restart that run. Swap `Needs Human` back for `Loop` and the ticket
+  carries on from its ledger, the handoff that stopped dispatched again. `PAUSE-QUOTA` (a
+  subscription usage limit; clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are
+  the conductor's own.
 - **Ctrl-C once** stops claiming, withdraws the session — it ends `aborted`, which is
   resumable — and waits for the run to wind up. **Ctrl-C again** exits at once; the
   journal is left `running` under a dead pid, which the next boot resumes.
