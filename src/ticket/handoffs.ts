@@ -107,13 +107,28 @@ export function parseLedger(text: string): LedgerEntry[] {
   return entries;
 }
 
+const STEP_LINE = /^step \d+ \|/i;
+
+/**
+ * The routing lines a digest keeps, and how many it left out. Only the first
+ * `max` are kept, so a digest stays short however much an agent wrote — except
+ * a plan's `step <n> |` lines, which are kept wherever they fall: a session
+ * that starts from the digest implements exactly the steps it lists, and a
+ * step cut off the end would simply never be built.
+ */
+function routed(report: string, max: number): { kept: string[]; dropped: number } {
+  const all = report.split('\n').map((line) => line.trim()).filter((line) => ROUTING_LINE.test(line) || CLEAN_VERDICT.test(line));
+  const kept = all.filter((line, at) => at < max || STEP_LINE.test(line));
+  return { kept, dropped: all.length - kept.length };
+}
+
 /**
  * The lines of a report the orchestrator's rules act on (artifact paths,
  * commits, findings, verdicts, a reviewer's clean verdict, case results), trimmed and in order. Prose is
- * left out so a digest stays short however much an agent wrote.
+ * left out; so is anything past the first `max` lines that is not a plan step.
  */
 export function routingLines(report: string, max = DEFAULT_ROUTING_LINES): string[] {
-  return report.split('\n').map((line) => line.trim()).filter((line) => ROUTING_LINE.test(line) || CLEAN_VERDICT.test(line)).slice(0, max);
+  return routed(report, max).kept;
 }
 
 const ENDED_CLEANLY = 'finished';
@@ -128,8 +143,12 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
   const lines = ['## Handoffs so far'];
   for (const e of entries) {
     lines.push(`${e.n}. ${e.agent} — ${oneLine(e.description)} — ${e.status}`);
-    const routing = routingLines(e.report);
-    const detail = [...(routing.length > 0 ? routing : [NO_ROUTING_LINES]), ...e.facts.split('\n').filter(Boolean)];
+    const { kept, dropped } = routed(e.report, DEFAULT_ROUTING_LINES);
+    const detail = [
+      ...(kept.length > 0 ? kept : [NO_ROUTING_LINES]),
+      ...(dropped > 0 ? [`… ${dropped} more line(s) in the ledger`] : []),
+      ...e.facts.split('\n').filter(Boolean),
+    ];
     for (const line of detail) lines.push(`   ${line}`);
   }
   lines.push(`On disk: ${disk.artifacts.length > 0 ? disk.artifacts.join(', ') : 'nothing yet'}`);

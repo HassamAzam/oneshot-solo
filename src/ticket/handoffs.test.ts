@@ -282,3 +282,34 @@ test('runDigest reads the ledger, the artifacts on disk and the branch as they s
   assert.ok(later.includes('On disk: 412-design.md, 412-plan.md, 412-handoffs.md'));
   assert.match(later, /Commits on the branch: [0-9a-f]{7,} step 1: add field\n/);
 });
+
+const steps = (n: number): string[] => Array.from({ length: n }, (_, i) => `step ${i + 1} | ${i % 2 ? 'frontend' : 'backend'} | Step number ${i + 1}`);
+const assumed = (n: number): string[] => Array.from({ length: n }, (_, i) => `assumed: choice ${i + 1}`);
+
+test('the digest keeps every plan step, however many other lines the report carries', () => {
+  const report = ['wrote: /art/412-plan.md', ...assumed(8), ...steps(14)].join('\n');
+  const plan: LedgerEntry = { ...e1, n: 2, agent: 'solo-plan', description: 'write the plan', report };
+  const lines = digestOf([plan], { artifacts: [], commits: [] }).split('\n');
+  for (const step of steps(14)) assert.ok(lines.includes(`   ${step}`), step);
+  assert.ok(!lines.some((l) => l.includes('more line(s) in the ledger')), 'nothing was left out, so nothing says so');
+  assert.deepEqual(routingLines(report).filter((l) => l.startsWith('step ')), steps(14));
+});
+
+test('a digest that leaves lines out says how many, and still keeps every step', () => {
+  const report = ['wrote: /art/412-plan.md', ...assumed(25), ...steps(14), 'migrations: yes'].join('\n');
+  const plan: LedgerEntry = { ...e1, n: 2, agent: 'solo-plan', description: 'write the plan', report, facts: 'reviewers: spec-conformance-agent' };
+  const lines = digestOf([plan], { artifacts: [], commits: [] }).split('\n');
+  assert.deepEqual(lines.slice(0, 2), ['## Handoffs so far', '2. solo-plan — write the plan — completed']);
+  assert.deepEqual(lines.slice(2, 22), ['   wrote: /art/412-plan.md', ...assumed(19).map((l) => `   ${l}`)]);
+  assert.deepEqual(lines.slice(22, 36), steps(14).map((l) => `   ${l}`));
+  assert.deepEqual(lines.slice(36, 38), ['   … 7 more line(s) in the ledger', '   reviewers: spec-conformance-agent'], 'six assumed lines and the migrations line');
+  assert.equal(lines.filter((l) => l.includes('more line(s) in the ledger')).length, 1);
+  const one = digestOf([{ ...plan, report: ['wrote: /art/412-plan.md', ...assumed(20)].join('\n') }], { artifacts: [], commits: [] });
+  assert.ok(one.includes('   … 1 more line(s) in the ledger'));
+});
+
+test('routingLines caps the other kinds where it did, and a step past the cap is still kept', () => {
+  const report = ['wrote: /art/412-plan.md', 'assumed: a', 'assumed: b', 'assumed: c', 'step 1 | backend | One', 'migrations: no', 'step 2 | frontend | Two'].join('\n');
+  assert.deepEqual(routingLines(report, 3), ['wrote: /art/412-plan.md', 'assumed: a', 'assumed: b', 'step 1 | backend | One', 'step 2 | frontend | Two']);
+  assert.deepEqual(routingLines(report, 0), ['step 1 | backend | One', 'step 2 | frontend | Two']);
+});
