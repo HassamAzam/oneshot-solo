@@ -74,11 +74,14 @@ npm run report -- 8420           # one run as a single HTML file
 and, under `artifacts/`, what the run wrote: `<iid>-ticket.md` (the ticket, written by the
 conductor for the agents to read), `<iid>-repro.md` (Bug runs), `<iid>-design.md`,
 `<iid>-plan.md`, `cases.json`, `<iid>-verify.md`, `<iid>-handoffs.md` (the ledger: every
-brief and report, in order), `<iid>-result.json` (written by `solo-mr`) and screenshots.
+handoff that started, in order, with its brief, its report and how it ended — `completed`,
+`failed` when the tool call errored, `interrupted` when the session ended first),
+`<iid>-result.json` (written by `solo-mr`) and screenshots.
 Each attempt's page has a **Sessions** table with one row per session, orchestrator and
 handoffs, and a handoff row opens to its brief and report.
 The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — not merged:
-<why>", or "Oneshot stopped: **<why>**".
+<why>", or "Oneshot stopped: **<why>**". Under `merge.mode: "manual"` the why reads
+"merge.mode is manual — auto would have merged" or "… — auto would refuse: <the reasons>".
 
 ## The three things that stop a run
 
@@ -103,11 +106,19 @@ Swap `Needs Human` or `In Review` for `Loop` and the ticket carries on from its 
 rather than starting over. The conductor copies the
 earlier run's artifacts into the new run: design, plan, cases, the ledger and screenshots,
 and the earlier result file under the name `<iid>-result.prev.json`, so it can never be
-read as the new run's result. It writes the ticket file again from the ticket as it is now,
-records `continues` (the earlier run id) and `earlier` (how it ended) in the new journal,
-and the orchestrator starts from a digest of the ledger. Edit the ticket first if the
-reason it stopped was the ticket. A ticket whose earlier merge request was merged starts
-fresh, with a new branch and nothing carried.
+read as the new run's result. The earlier ticket file is not copied: the conductor writes
+it again from the ticket as it is now. The new journal records `continues` (the earlier run
+id), `earlier` (how it ended) and `earlierEntries` (how many ledger entries are the earlier
+run's), and the orchestrator starts from a digest of the ledger with a line marking where
+the earlier run ended.
+
+What it does first depends on how that run ended. A run that stopped on a handoff's own
+line — a `verdict: not-reproduced`, a `could not:` — has that handoff dispatched again,
+because sending the ticket back is the answer to it: edit the ticket first if the reason
+was the ticket. Otherwise the last handoff is dispatched again unless its report, or for an
+implement step its `git:` lines, show it finished. A run that had finished starts again at
+review. A ticket whose earlier merge request was merged starts fresh, with a new branch and
+nothing carried.
 
 ## The first live run
 
@@ -127,8 +138,9 @@ Check, on that page and the ticket:
       (the header's orchestrator share, and `orch%` in `npm run status`).
 - [ ] **Every handoff row has exact tokens** — no `~` on any count. A `~` means that
       session's transcript could not be read or was incomplete.
-- [ ] **The rows add up** — they sum to the total, and *other* (compaction and the CLI's
-      helper calls) is small.
+- [ ] **The rows add up** — the total is unmarked and equals the **SDK total** row under
+      it, and *other* (compaction and the CLI's helper calls) is small. A `~` on the total
+      with the two rows differing means a row is over-counted.
 - [ ] **One commit per plan step** — one `step <n>:` commit per implement handoff, visible
       as `git:` lines in the ledger (`<iid>-handoffs.md`, linked from the page).
 - [ ] **Reviewers dispatched together** — the review rows start within the same second.
@@ -150,9 +162,12 @@ its note reads "auto would have merged". Until then every run stops at `In Revie
 
 `npm run doctor`'s *Orchestrator* section first checks that the superpowers plugin
 directory holds the two skills Solo links in. Unless you pass `--no-probe` it then runs one
-real short session built from a run's own options on Haiku, with a probe agent and one
-dispatch outside the roster, and one turn on the orchestrator's model. It spends
-subscription turns. Each failing line, as doctor prints it, and what it means:
+real short session built from a run's own options on Haiku, with a probe agent, a run's
+own callbacks around the dispatch writing to a scratch ledger, and one dispatch outside the
+roster; then one turn on the orchestrator's model. It spends subscription turns. A probe
+with a failing line keeps its frames, its ledger and the transcript paths it recorded in a
+temporary directory and prints the path. Each failing line, as doctor prints it, and what
+it means:
 
 | line | what it means |
 |---|---|
@@ -167,6 +182,10 @@ subscription turns. Each failing line, as doctor prints it, and what it means:
 | `the agent's own tool did not run` | an agent dispatched from the restricted main thread lost its own tools |
 | `brainstorming preload not verified` | no heading could be read from the plugin's `brainstorming/SKILL.md`, so the preload could not be compared |
 | `brainstorming was not preloaded into the agent` | the agent did not recite the skill file's first and last heading. Check that `.claude/skills/brainstorming` links into the plugin directory (the conductor re-composes `.claude` at boot) |
+| `agent facts did not reach the agent` | the agent did not give back the marker the conductor injected as it started, so an agent in a run would start without the run's facts or its report contract. Check the SubagentStart callback in `src/ticket/hooks.ts`; the line carries what the agent answered |
+| `after-facts did not reach the orchestrator` | the orchestrator's result did not carry the marker handed back with the agent's report, so in a run it would see no `git:` or `reviewers:` line and read every implement step as failed. Check the PostToolUse callback on the dispatch tool in `src/ticket/hooks.ts` |
+| `the ledger entry was not written from the dispatch's response` | the scratch ledger does not hold exactly one `completed` entry for the probe agent with a report: the dispatch tool's response is no longer in the shape `src/ticket/handoffs.ts` reads, or a refused dispatch was recorded. A finished run could not be confirmed from such a ledger, and would not merge |
+| `the transcript paths were not named` | the hook payloads did not carry the session's or the agent's transcript path, or the file is not on disk, so every row of the Sessions table would be an estimate (`~`) |
 | `a dispatch outside the roster was not refused` | the allowlist or the guard let an unlisted agent through, or the probe never tried |
 | `no structured result` | the orchestrator settled without its structured result |
 | `orchestrator model <model> not accepted` | the configured model is not accepted: set `ONESHOT_MODEL` to one this account can use |
@@ -174,13 +193,21 @@ subscription turns. Each failing line, as doctor prints it, and what it means:
 If the plugin directory is not found, set `ONESHOT_SUPERPOWERS_PATH` to it (the one holding
 `skills/brainstorming/SKILL.md`).
 
+Outside the probe, doctor's *Config* section fails with `roster agent '<name>' has no agent
+file the session will load` when `config/project.json` names an agent that has no
+`context/agents/<name>.md`, whose file names itself differently, or that Solo keeps out of
+the session. A dispatch to it would fail mid-run.
+
 ## Status (2026-11-11)
 
-- **Tests:** `npm test` 354/354; `bash scripts/verify-hooks.sh` 191 hook cases, 0 failed;
+- **Tests:** `npm test` 425/425; `bash scripts/verify-hooks.sh` 196 hook cases, 0 failed;
   `npm run check` clean.
-- **Orchestrator probe:** passed all 11 lines on this desk on 2026-11-11 (CLI 2.1.296). No
-  ticket has run live on the orchestrator yet.
+- **Orchestrator probe:** passed all 15 lines on this desk on 2026-11-11 (CLI 2.1.296), the
+  four that exercise the callbacks around a handoff among them. No ticket has run live on
+  the orchestrator yet.
+- **`merge.mode` is `"manual"`** in `config/project.json`: a run stops at `In Review` and its
+  note says what `auto` would have done.
 - **The first live run** is the ticket number typed into the dashboard, or
-  `npm start -- --ticket <small iid>`, with `merge.mode: "manual"` until one dashboard page
-  has been read end to end (*The first live run*, above).
+  `npm start -- --ticket <small iid>`. Read it against the checklist under *The first live
+  run*, above, before setting `merge.mode` to `"auto"`.
 - **Rotate the GitLab token** if the implementation transcripts are ever shared.

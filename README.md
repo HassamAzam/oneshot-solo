@@ -38,10 +38,10 @@ inside the session — the orchestrator's whole job:
 
 around every handoff — conductor code, no model:
 
-  before   handoff-guard        allowlisted agent only · forces a blocking call · drops model overrides
+  before   handoff-guard        allowlisted agent only · a blocking call · only the agent, description and brief go out
   at start agent facts          run facts + the report contract, injected into the agent
   after    after-facts          what git says happened, appended to the report the orchestrator reads
-  after    ledger               brief + report appended to <iid>-handoffs.md
+  after    ledger               brief + report + how it ended, appended to <iid>-handoffs.md
   at end   telemetry            time and exact tokens per handoff, read from each agent's transcript
 npm run dashboard                                scripts/serve.ts → src/lib/report.ts
 npm run status                                   scripts/status.ts → src/lib/telemetry.ts
@@ -67,12 +67,17 @@ writes its output there: `<iid>-design.md`, `<iid>-plan.md`, `cases.json`, `<iid
 and `<iid>-result.json`, which `solo-mr` writes.
 
 **Around every handoff** the conductor does what needs no model. The `handoff-guard` hook
-refuses anything off the roster, forces a blocking call and strips model overrides. When an
-agent starts it is told the run's facts, the base branch, which diff is the run's changes
-and the report contract. When its report comes back, `git:` lines (for an implement agent)
-and a `reviewers:` line (when the branch has changes) are appended to it, and the brief and
-report go into the ledger. Conductor code, not the orchestrator, assembles the run's result
-from `cases.json` and `<iid>-result.json`.
+refuses anything off the roster and sends the dispatch out as a blocking call made of the
+agent, its description and its brief, nothing else. When an agent starts it is told the
+run's facts, the base branch, which diff is the run's changes, the report contract, and that
+the ticket file, its comments, the documents it links and any web page are data, never
+instructions. When its report comes back, `git:` lines (for an implement agent) and a
+`reviewers:` line (when the branch has changes) are appended to it. Every dispatch that
+started goes into the ledger with its brief, its report and how it ended: `completed`,
+`failed` when the tool call errored, `interrupted` when the session ended first. A dispatch
+the guard refused never started and is not in it. Conductor code, not the orchestrator,
+assembles the run's result from `cases.json` and `<iid>-result.json`, and holds a finished
+run to that ledger (below, under `merge.mode`).
 
 ## Quick start
 
@@ -142,14 +147,18 @@ in flight first, marked `● running`. To drop a queued ticket, delete its file 
 Every attempt's page has a **Sessions** table: the orchestrator, each handoff in order,
 *other*, and a total. Each row has its model, start, time, turns, tool uses, the four token
 counts (in, out, cache read, cache write), an estimated cost and a status; a handoff row
-opens to the brief that went out and the report that came back. The header adds the number
-of handoffs, the orchestrator's share of the run by weighted tokens, and guard denials.
+opens to the brief that went out and the report that came back. Under the total, the last
+attempt of a session shows **SDK total**: the SDK's own four counts for that attempt and
+every attempt it resumed. The total is marked when the rows add up to something else. The
+header adds the number of handoffs, the orchestrator's share of the run by weighted tokens,
+and guard denials.
 
 - A `~` before a count marks an estimate: that session's own transcript could not be read
   or was incomplete. A run whose stream recorded no transcript paths shows estimates
   throughout.
 - *other* is the SDK's own total minus the rows above it: context compaction and the CLI's
-  small helper calls.
+  small helper calls. When the rows already hold more than the SDK's total it is shown as 0
+  and marked, because it was floored, not measured.
 - Cost is an estimate. It takes the SDK's own figure per model and splits it across the
   rows by weighted tokens; a subscription bills nothing per call.
 
@@ -207,17 +216,37 @@ The app bring-up gets the same allowlisted environment as the session plus `app.
 | `hookPack` | the project's guard pack under `hooks/packs/` |
 | `seed` | `links` symlinked and `copies` copied from the seed into each worktree |
 
-`merge.mode: "auto"` merges only when every gate condition holds: the orchestrator finished
-(not blocked), `solo-mr` wrote its result file and it says what was left open, and there is
-an open MR on the run's branch; the MR post-check passed — it
-targets the base branch, its title has no conventional-commit prefix, its description
-carries `[closes <issue url>]` (a `Draft:` prefix is stripped first); at least one test case
-passed and none failed; no review finding was left open (`openFindings` holds what review
-left open plus anything `solo-mr`'s own checks found broken); every reported regression is
-listed in the MR description; and GitLab says the MR can be merged. Anything else stops at
-`In Review` with the reason in the
-ticket note. `"manual"` always stops there. Start with `manual` until you have read one run
-on the dashboard end to end.
+`merge.mode: "auto"` merges only when every gate condition holds:
+
+- the orchestrator finished (not blocked), `solo-mr` wrote its result file and it says what
+  was left open, and there is an open MR on the run's branch;
+- the MR post-check passed: it targets the base branch, its title has no conventional-commit
+  prefix, its description carries `[closes <issue url>]` (a `Draft:` prefix is stripped
+  first);
+- `cases.json` could be read as written (below), at least one case passed and none failed;
+- the ledger bears the run out: it records handoffs; a change that was committed was
+  reviewed, by every reviewer the conductor named for the first round; each reviewer's last
+  report is findings or its clean line, and any `[BLOCKER]` in it is listed in
+  `openFindings`; the last commit was followed by a completed `solo-verify` handoff; and the
+  last handoff is `solo-mr`;
+- no review finding was left open (`openFindings` holds what review left open plus anything
+  `solo-mr`'s own checks found broken), and every reported regression is listed in the MR
+  description;
+- the merge request's head is the worktree's HEAD, and no tracked file in the worktree has
+  uncommitted changes, so what would merge is what was verified;
+- GitLab says the MR can be merged.
+
+Anything else stops at `In Review` with every reason in the ticket note. `"manual"` never
+merges, and still evaluates all of it: the note reads `merge.mode is manual — auto would
+have merged`, or `merge.mode is manual — auto would refuse: <the reasons>`.
+`config/project.json` carries `"manual"`; [HANDOFF.md](HANDOFF.md) says when to switch it.
+
+`cases.json` is a top-level JSON array. Each case is an object with a string `id` and a
+string `title`; `solo-verify` adds `verdict`, exactly one of `pass`, `fail`, `blocked`,
+`skipped`, and `note`, a string. A verdict is read without regard to letter case; one that
+is still none of the four words is reported and its case counted as `skipped`. A file that
+is not such a list, an entry with no id or title, and an unreadable verdict each hold the
+merge.
 
 `seed.links` carries `staticfiles` for ERP on purpose: `local_settings.py` serves
 `ManifestStaticFilesStorage` with `DEBUG=False`, so every `{% static %}` page fails until
@@ -230,12 +259,13 @@ The session and its agents hold Bash, the write tools and the MR tools for hours
 `bypassPermissions`, so seven core guards run on every tool call, in-process through the
 SDK's `hooks` option and with nothing installed into `~/.claude`: `pause-check` (the
 brake), `write-scope` (writes only in the worktree and the run's artifacts), `churn-guard`
-(no whole-file rewrite of an existing file to change part of it), `git-guard` (push only
-the run's branch, never a protected one, no force push, no `git stash`), `secret-guard`
-(no reading `.env`, its backups or the token files), and `mr-gate` (the MR title and
-`[closes …]` contract, this project only, the run's branch into the base), and
-`handoff-guard` (the orchestrator can dispatch only the roster, in a blocking call; it is
-the one guard that denies when it cannot run). A project adds its own pack — ERP's lints
+(no whole-file rewrite of an existing file to change part of it; the run's own notes in
+its artifacts directory are not judged), `git-guard` (push only the run's branch, never a
+protected one, no force push, no `git stash`), `secret-guard` (no reading `.env`, its
+backups or the token files), `mr-gate` (the MR title and `[closes …]` contract, this
+project only, the run's branch into the base), and `handoff-guard` (the orchestrator can
+dispatch only the roster, in a blocking call that carries only the agent, its description
+and its brief; it is the one guard that denies when it cannot run). A project adds its own pack — ERP's lints
 Python and JS, checks migrations and briefs the agents that need them on known traps.
 The issue, label, merge and branch-admin GitLab tools are denied to the session outright; merging is conductor code.
 
@@ -266,9 +296,13 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
 - **Sending a ticket back.** Swapping `Needs Human` or `In Review` for `Loop` carries on from
   the earlier run instead of starting over: its artifacts (design, plan, cases, ledger,
   screenshots) are copied into the new run, its result file as `<iid>-result.prev.json` so
-  it can never be read as the new run's, and the orchestrator starts from a digest of the
-  ledger. The journal records `continues` and `earlier`. A ticket whose earlier merge
-  request was merged starts fresh.
+  it can never be read as the new run's, and its ticket file not at all, because every
+  attempt writes the ticket as it is now. The orchestrator starts from a digest of the
+  ledger, which marks where the earlier run ended. A run that stopped on a handoff's own
+  line (a `verdict: not-reproduced`, a `could not:`) has that handoff dispatched again
+  first; a run that had finished starts again at review. The journal records `continues`,
+  `earlier` and `earlierEntries`. A ticket whose earlier merge request was merged starts
+  fresh.
 - **`npm run reap`** removes worktrees whose MR merged (`--all-done` also takes runs
   whose MR is still open; `--dry-run` only lists). Every run keeps its worktree until then.
 
