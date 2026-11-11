@@ -1101,14 +1101,18 @@ ${lines}
 ${reviewer ? REVIEWER_REPORT : 'After them, at most 15 lines of notes. Anything longer belongs in the file you wrote.'}`;
 };
 
-const implementFacts = (c: PromptContext): string => `## Implement rules
+const implementFacts = (c: PromptContext): string => {
+  const base = baseBranch();
+  return `## Implement rules
 - Work only on branch \`${c.branch}\` in \`${c.worktree}\`, and only in the files your plan step names. If the step needs another file, change it and say why on an \`assumed:\` line.
 - Your brief names a plan step by number: read that step in the plan file, and the design file for its context. Commit the step as \`step <n>: <what>\`. A fix handoff — a review finding or a failing case pasted in your brief — commits as \`fix: <what>\`; if you dispute the finding, commit nothing and report why, with the evidence. Never amend, rebase or reset an earlier commit.
 - The plan's reuse verdicts are binding. A reuse, extend or collapse entry is what you build on; a rejected entry is a candidate you do not reuse, extend or collapse onto, for the reason on its line.
 - Follow the plan. If executing the step proves it wrong — the research missed something, the helper it names does not do what it claims — do the right thing instead and say so on an \`assumed:\` line. Do not silently implement a different design, and do not implement one you know to be wrong.
 - Lint is a gate: run the project's linters over the files you touched and report on your \`lint:\` line what they printed. The pre-commit hook is broken here, so \`--no-verify\` is permitted, and the linters are the only thing standing in for it. Never report clean without having run them.
+- A lint or test failure your change introduced and you could not fix is also a \`could not:\` line: the step is not done, and the orchestrator routes on that line, not on what \`lint:\` or \`tests:\` say. A failure that also fails on \`origin/${base}\` is reported on your \`tests:\` line as pre-existing and is not a \`could not:\`.
 - Migrations keep the ERP's own standard, verification included, as your own agent file states it. A model change with no migration is a broken deploy.
 - The app, the browser and screenshots belong to \`solo-verify\`: do not bring the app up or drive a browser, even where your own instructions ask for a screenshot.`;
+};
 
 /** What the conductor tells every agent when it starts: the run, the environment, its report lines, and for implement agents their rules. */
 export function agentFacts(c: PromptContext, agentType: string): string {

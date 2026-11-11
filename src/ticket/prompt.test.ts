@@ -188,3 +188,13 @@ test('a reviewer is told the ticket file is its ticket body, and never to quote 
   }
   for (const a of ['backend-agent', 'solo-design', 'solo-mr']) assert.ok(!agentFacts(ctx, a).includes('ticket body your own instructions ask for'), a);
 });
+
+test('an implement agent reports a lint or test failure it introduced as could not:, and one that fails on the base branch as pre-existing', () => {
+  const base = projectConfig().branches.base;
+  for (const a of ['backend-agent', 'frontend-agent']) {
+    const facts = agentFacts(ctx, a);
+    assert.ok(facts.includes('A lint or test failure your change introduced and you could not fix is also a `could not:` line: the step is not done'), a);
+    assert.ok(facts.includes(`A failure that also fails on \`origin/${base}\` is reported on your \`tests:\` line as pre-existing and is not a \`could not:\``), a);
+  }
+  assert.ok(!agentFacts(ctx, 'solo-design').includes('failure your change introduced'), 'the rule is for implement agents only');
+});
