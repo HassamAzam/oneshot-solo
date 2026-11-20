@@ -200,7 +200,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_SUPERPOWERS_PATH` | the plugin dir the two linked skills come from; default read from `~/.claude/plugins/installed_plugins.json` |
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
-| `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24) |
+| `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` / `ONESHOT_CLAIM_SETTLE_MS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24 h); how long a fresh claim waits for a simultaneous claimant's note before it counts (15000) |
 | `ONESHOT_DASHBOARD_PORT` / `ONESHOT_DASHBOARD_HOST` / `ONESHOT_DASHBOARD_TOKEN` | the dashboard's port (8787), bind address (default loopback) and the Basic-auth password it requires off loopback |
 | `ONESHOT_PEER_STATE_DIRS` | `state/` dirs of other conductors on this machine; their `PAUSE-QUOTA` parks this desk too |
 | `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Loop Solo` beside oneshot's `Loop Server`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
