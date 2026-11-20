@@ -13,7 +13,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { config as loadDotenv } from 'dotenv';
 import { deskUsername } from './identity.js';
 import {
@@ -221,6 +221,13 @@ export function repoIdentity(): { repo: GitlabRepo | null; error: string | null 
 }
 
 // ------------------------------------------------------------------ session
+
+/** How this desk names itself in the claim note it posts: ONESHOT_OPERATOR, else the OS user. */
+export function operatorName(): string {
+  const explicit = envOr('ONESHOT_OPERATOR');
+  if (explicit) return explicit;
+  try { return userInfo().username; } catch { return 'oneshot'; }
+}
 
 /** The model the orchestrator — the session's main thread — runs on. */
 export function sessionModel(): string { return envOr('ONESHOT_MODEL', 'claude-fable-5-1'); }

@@ -7,6 +7,7 @@
  * run journal: status claimed/running under a live pid (isClaimed).
  */
 import { gitlabUsername, pickupLabel, projectConfig } from '../lib/config.js';
+import { foreignOwner, type Claim } from '../lib/claims.js';
 import { issuesWithEntryLabel, type Issue } from '../lib/gitlab.js';
 import { isClaimed, readJournal } from '../lib/journal.js';
 import { isReachable, netState } from '../lib/reachability.js';
@@ -33,7 +34,7 @@ export async function scan(): Promise<WatchResult> {
     if (res.kind === 'auth') log.error('GitLab refused the token — check its scope (needs api)', { status: res.status });
     return { candidates: [], skipped: [], held: `gitlab ${res.kind}` };
   }
-  return triage(res.data);
+  return withoutForeign(triage(res.data), foreignOwner);
 }
 
 /**
@@ -78,6 +79,27 @@ export function triage(issues: Issue[], me: string = gitlabUsername(), required:
   }
 
   return { candidates: orderCandidates(candidates, (iid) => readJournal(iid)?.status ?? null), skipped };
+}
+
+type OwnerLookup = (iid: number, mine: string | null) => Promise<{ claim: Claim | null; unknown: boolean }>;
+
+/**
+ * Candidates minus the ones another conductor's live claim note is on: the
+ * ticket's comments are the one state every conductor on the project shares.
+ * A ticket whose notes could not be read is held, not taken — "cannot tell"
+ * is not "nobody's". Each is a skip line, so the operator sees why a labelled
+ * ticket is not being worked.
+ */
+export async function withoutForeign(r: WatchResult, lookup: OwnerLookup): Promise<WatchResult> {
+  const candidates: Issue[] = [];
+  const skipped = [...r.skipped];
+  for (const issue of r.candidates) {
+    const owner = await lookup(issue.iid, readJournal(issue.iid)?.runId ?? null);
+    if (owner.unknown) skipped.push({ iid: issue.iid, why: 'claims unreadable — GitLab did not answer' });
+    else if (owner.claim) skipped.push({ iid: issue.iid, why: `claimed by run ${owner.claim.runId} (another conductor)` });
+    else candidates.push(issue);
+  }
+  return { ...r, candidates, skipped };
 }
 
 /**

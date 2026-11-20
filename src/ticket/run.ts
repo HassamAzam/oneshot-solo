@@ -24,9 +24,10 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  PROJECT_TARGET, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
+  PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
 } from '../lib/config.js';
-import { getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
+import { addIssueNote, getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
+import { claimNoteBody, foreignOwner, type Claim } from '../lib/claims.js';
 import {
   archiveRun, ensureRunDirs, pidAlive, readJournal, recordPhase, transcriptPath, updateJournal, writeJournal,
   type HandoffRecord, type OrchestratorUsage, type RunJournal, type TokenCount,
@@ -394,6 +395,57 @@ function lastSessionId(j: RunJournal): string | undefined {
   return [...j.phases].reverse().find((p) => p.sessionId)?.sessionId;
 }
 
+export interface ClaimDeps {
+  foreignOwner: (iid: number, mine: string | null) => Promise<{ claim: Claim | null; unknown: boolean }>;
+  addIssueNote: (iid: number, body: string) => Promise<{ ok: boolean }>;
+}
+const REAL_CLAIM: ClaimDeps = { foreignOwner, addIssueNote };
+
+export type ClaimResult =
+  | { refused: string }
+  | { runId: string; resuming: true; existing: RunJournal; archived: null }
+  | { runId: string; resuming: false; existing: RunJournal | null; archived: string | null };
+
+/**
+ * The claim: this desk's journal, then the ticket's own notes.
+ *
+ * The journal decides fresh / resume / refuse (decideClaim). Then the ticket's
+ * comments are read for another conductor's live claim — the one state every
+ * conductor on the project shares — and notes that cannot be read are "cannot
+ * tell", not "nobody's": the ticket is left alone until the next tick. A
+ * fresh claim posts the claim note in oneshot's format so the other conductor
+ * sees it; a resume is the same run and posts nothing.
+ */
+export async function claimTicket(
+  iid: number, title: string, opts: { force?: boolean } = {}, deps: ClaimDeps = REAL_CLAIM,
+): Promise<ClaimResult> {
+  const existing = readJournal(iid);
+  const decision = decideClaim(existing, { force: opts.force });
+  if (decision === 'refuse') return { refused: refusal(existing!) };
+
+  const owner = await deps.foreignOwner(iid, existing?.runId ?? null);
+  if (owner.unknown) return { refused: 'claims unreadable — GitLab did not answer; will retry next tick' };
+  if (owner.claim) return { refused: `claimed by run ${owner.claim.runId} (another conductor${owner.claim.author ? `, ${owner.claim.author}` : ''})` };
+
+  ensureRunDirs(iid);
+  if (decision === 'resume' && existing !== null) {
+    writeJournal({
+      ...existing, status: 'claimed', pid: process.pid, stoppedAt: undefined,
+      // An attempt still 'running' belonged to the conductor that died.
+      phases: existing.phases.map((p) => (p.status === 'running' ? { ...p, status: 'aborted' as const } : p)),
+    });
+    log.phase(`#${iid} resuming run ${existing.runId} at attempt ${existing.phases.length}  ${title.slice(0, 60)}`);
+    return { runId: existing.runId, resuming: true, existing, archived: null };
+  }
+  const runId = newRunId();
+  const archived = existing ? archiveRun(iid, existing.runId) : null;
+  writeJournal({ runId, iid, project: PROJECT_TARGET, title, url: issueUrl(iid), createdAt: Date.now(), status: 'claimed', pid: process.pid, phases: [] });
+  log.phase(`#${iid} claimed as run ${runId}  ${title.slice(0, 60)}`);
+  const posted = await deps.addIssueNote(iid, claimNoteBody(runId, operatorName()));
+  if (!posted.ok) log.warn(`#${iid} claim note not posted — another conductor cannot see this claim`);
+  return { runId, resuming: false, existing, archived };
+}
+
 /**
  * Claim, prepare, run and finish one ticket. Returns the journal's final
  * status — or, when the ticket was not claimed, the status that stopped it.
@@ -416,24 +468,12 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     return 'aborted';
   }
 
-  const existing = readJournal(iid);
-  const decision = decideClaim(existing, { force: opts.force });
-  if (decision === 'refuse') {
-    log.warn(`#${iid} not claimed: ${refusal(existing!)}`);
-    return existing!.status;
+  const claimed = await claimTicket(iid, issue.data.title, opts);
+  if ('refused' in claimed) {
+    log.warn(`#${iid} not claimed: ${claimed.refused}`);
+    return readJournal(iid)?.status ?? 'aborted';
   }
-  const resuming = decision === 'resume' && existing !== null;
-  const runId = resuming ? existing.runId : newRunId();
-  const archived = !resuming && existing ? archiveRun(iid, existing.runId) : null;
-  ensureRunDirs(iid);
-  writeJournal(resuming
-    ? {
-      ...existing, status: 'claimed', pid: process.pid, stoppedAt: undefined,
-      // An attempt still 'running' belonged to the conductor that died.
-      phases: existing.phases.map((p) => (p.status === 'running' ? { ...p, status: 'aborted' as const } : p)),
-    }
-    : { runId, iid, project: PROJECT_TARGET, title: issue.data.title, url: issueUrl(iid), createdAt: Date.now(), status: 'claimed', pid: process.pid, phases: [] });
-  log.phase(`#${iid} ${resuming ? `resuming run ${runId} at attempt ${existing.phases.length}` : `claimed as run ${runId}`}  ${issue.data.title.slice(0, 60)}`);
+  const { runId, resuming, existing, archived } = claimed;
 
   try {
     const ticket = await fetchTicket(iid);

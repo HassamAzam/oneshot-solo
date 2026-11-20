@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
-import { describe, orderCandidates, triage } from './scan.js';
+import { describe, orderCandidates, triage, withoutForeign } from './scan.js';
 import { ensureRunDirs, writeJournal } from '../lib/journal.js';
 import type { Issue } from '../lib/gitlab.js';
 
@@ -57,4 +57,14 @@ test('triage drops a ticket without the pickup label silently', () => {
 test('triage with no pickup label takes every entry-labelled ticket as before', () => {
   const r = triage([issue(23), issue(24, { labels: ['Loop', 'Loop Solo'] })], 'me', null);
   assert.deepEqual(r.candidates.map((c) => c.iid), [23, 24]);
+});
+
+test('withoutForeign moves a candidate another conductor has claimed into skipped, naming the run, and holds one whose claims cannot be read', async () => {
+  const owner = async (iid: number) => iid === 41
+    ? { claim: { noteId: 1, runId: 'r-theirs-1', author: 'bot', createdAt: 1 }, unknown: false }
+    : iid === 42 ? { claim: null, unknown: true } : { claim: null, unknown: false };
+  const r = await withoutForeign({ candidates: [issue(41), issue(42), issue(43)], skipped: [] }, owner);
+  assert.deepEqual(r.candidates.map((c) => c.iid), [43]);
+  assert.match(r.skipped.find((s) => s.iid === 41)!.why, /claimed by run r-theirs-1 \(another conductor\)/);
+  assert.match(r.skipped.find((s) => s.iid === 42)!.why, /claims unreadable/);
 });

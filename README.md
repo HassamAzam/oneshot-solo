@@ -196,6 +196,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_SUPERPOWERS_PATH` | the plugin dir the two linked skills come from; default read from `~/.claude/plugins/installed_plugins.json` |
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
+| `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24) |
 | `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Loop Solo` beside oneshot's `Loop Server`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
 
 Never set `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or
@@ -284,6 +285,13 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
   carries on from its ledger, the handoff that stopped dispatched again. `PAUSE-QUOTA` (a
   subscription usage limit; clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are
   the conductor's own.
+- **Claims across conductors.** A fresh claim posts `Oneshot claimed this ticket — run \`r-…\`
+  (<operator>)` on the ticket, the phrase oneshot's own conductors read, and before claiming Solo
+  reads the ticket's notes for another conductor's live claim (oldest live claim owns the
+  ticket; a claim is live until a stop or finish note names its run, or for
+  `ONESHOT_CLAIM_STALE_HOURS`, default 24). Such a ticket is skipped with the run named; a
+  ticket whose notes cannot be read is held, not taken. `ONESHOT_OPERATOR` names this desk in
+  the note (default: the OS user).
 - **Ctrl-C once** stops claiming, withdraws the session — it ends `aborted`, which is
   resumable — and waits for the run to wind up. **Ctrl-C again** exits at once; the
   journal is left `running` under a dead pid, which the next boot resumes.

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
 import {
-  attemptLoop, carryForward, decideClaim, earlierOf, earlierRunOf, isComeback, leaseFor, outcomeOf, recordComeback, CLAIM_COOLDOWN_MS,
+  attemptLoop, carryForward, claimTicket, decideClaim, earlierOf, earlierRunOf, isComeback, leaseFor, outcomeOf, recordComeback, CLAIM_COOLDOWN_MS,
   type AttemptPrep, type LeaseDeps,
 } from './run.js';
 import { renderEntry } from './handoffs.js';
@@ -396,4 +396,39 @@ test('carryForward leaves the earlier run\'s ticket file behind: every attempt w
   assert.equal(readFileSync(join(artifactDir(45), '45-design.md'), 'utf8'), 'design');
   assert.equal(readFileSync(join(archived, 'artifacts', '45-ticket.md'), 'utf8'), 'the ticket as it was last time', 'the archive keeps its own');
   assert.deepEqual(readdirSync(dirname(artifactDir(45))).filter((n) => n.includes('.carry-')), [], 'nothing is left of the staging directory');
+});
+
+const noForeign = async () => ({ claim: null, unknown: false });
+
+test('a fresh claim posts exactly one claim note carrying the run id, and writes the journal claimed', async () => {
+  const posted: string[] = [];
+  const r = await claimTicket(131, 'claims', {}, { foreignOwner: noForeign, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true }; } });
+  assert.ok(!('refused' in r));
+  assert.equal(posted.length, 1);
+  assert.match(posted[0]!, new RegExp(`claimed this ticket — run \`${r.runId}\``));
+  assert.equal(readJournal(131)!.status, 'claimed');
+});
+
+test('a resume (journal running under a dead pid) posts no second claim note', async () => {
+  ensureRunDirs(132); writeJournal({ runId: 'r-132', iid: 132, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'running', pid: 2_000_000_000, phases: [] });
+  const posted: string[] = [];
+  const seen: Array<string | null> = [];
+  const r = await claimTicket(132, 't', {}, { foreignOwner: async (_iid, mine) => { seen.push(mine); return { claim: null, unknown: false }; }, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true }; } });
+  assert.ok(!('refused' in r) && r.resuming && r.runId === 'r-132');
+  assert.deepEqual(seen, ['r-132'], 'the journal run id is handed over as "mine"');
+  assert.deepEqual(posted, []);
+});
+
+test('a ticket with a foreign live claim is not claimed and no journal is written', async () => {
+  const r = await claimTicket(133, 't', {}, { foreignOwner: async () => ({ claim: { noteId: 5, runId: 'r-theirs-1', author: 'bot', createdAt: 1 }, unknown: false }), addIssueNote: async () => { throw new Error('must not post'); } });
+  assert.ok('refused' in r);
+  assert.match(r.refused, /claimed by run r-theirs-1/);
+  assert.equal(readJournal(133), null);
+});
+
+test('when the claims cannot be read the ticket is not claimed either', async () => {
+  const r = await claimTicket(134, 't', {}, { foreignOwner: async () => ({ claim: null, unknown: true }), addIssueNote: async () => { throw new Error('must not post'); } });
+  assert.ok('refused' in r);
+  assert.match(r.refused, /claims unreadable/);
+  assert.equal(readJournal(134), null);
 });
