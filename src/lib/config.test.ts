@@ -142,3 +142,20 @@ test('the agents block is validated when the config loads, and each fault is nam
   }
   assert.match(fault({ review: [good.review[0], 'spec-conformance-agent'] }), /^config\/project\.json agents\.review\[1\] must be /);
 });
+
+test('pickupLabel is null when unset and the trimmed label when set', async () => {
+  const { pickupLabel } = await import('./config.js');
+  process.env.ONESHOT_PICKUP_LABEL = '';
+  assert.equal(pickupLabel(), null);
+  process.env.ONESHOT_PICKUP_LABEL = ' Loop Solo ';
+  assert.equal(pickupLabel(), 'Loop Solo');
+  delete process.env.ONESHOT_PICKUP_LABEL;
+});
+
+test('requiredLabels lists the pickup label when set', async () => {
+  const { requiredLabels, projectConfig } = await import('./config.js');
+  process.env.ONESHOT_PICKUP_LABEL = 'Loop Solo';
+  const names = requiredLabels(projectConfig()).map((l) => l.name);
+  assert.deepEqual(names, ['Loop', 'Merged', 'In Review', 'Needs Human', 'Loop Solo']);
+  delete process.env.ONESHOT_PICKUP_LABEL;
+});

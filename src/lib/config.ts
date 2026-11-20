@@ -155,12 +155,25 @@ export interface RequiredLabel { name: string; why: string }
 
 /** Every label the conductor acts on by name, with what depends on it. Doctor checks each exists. */
 export function requiredLabels(cfg: ProjectConfig = projectConfig()): RequiredLabel[] {
-  return [
+  const labels: RequiredLabel[] = [
     { name: cfg.labels.entry, why: 'the scan picks up tickets carrying it' },
     { name: cfg.labels.exit, why: 'applied when the MR is merged' },
     { name: cfg.labels.inReview, why: 'applied when the MR is open but not merged' },
     { name: cfg.labels.blocked, why: 'applied when a run stops and needs a person' },
   ];
+  const pickup = pickupLabel();
+  if (pickup) labels.push({ name: pickup, why: 'a ticket must also carry it for this desk to work it (ONESHOT_PICKUP_LABEL)' });
+  return labels;
+}
+
+/**
+ * ONESHOT_PICKUP_LABEL: a second label a ticket must carry, beside the entry
+ * label, for this desk to work it. The opt-in that keeps two conductors on one
+ * project off each other's tickets. Null when unset: the entry label alone is
+ * enough.
+ */
+export function pickupLabel(): string | null {
+  return envOr('ONESHOT_PICKUP_LABEL').trim() || null;
 }
 
 /** project.json `merge.mode`, unless ONESHOT_MERGE says `auto` or `manual`. */

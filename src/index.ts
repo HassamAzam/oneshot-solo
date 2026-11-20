@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import {
   DRY_RUN, PAUSE, PID_FILE, ROOT, RUNS, TICK_MS, WORK_REPO,
-  appPort, auditAuth, mergeMode, pathSources, projectConfig, repoIdentity, seedFrom, sessionModel, superpowersPath,
+  appPort, auditAuth, mergeMode, pathSources, pickupLabel, projectConfig, repoIdentity, seedFrom, sessionModel, superpowersPath,
 } from './lib/config.js';
 import { resolveToken, setupHint } from './lib/token.js';
 import { checkIdentity, describeIdentity, recheckIdentity } from './lib/identity.js';
@@ -138,7 +138,8 @@ async function banner(): Promise<void> {
   const cfg = projectConfig();
   log.banner('Oneshot Solo');
   log.info(`project    ${repoIdentity().repo?.project ?? '?'}  (work repo ${WORK_REPO})`);
-  log.info(`labels     "${cfg.labels.entry}" in  ->  "${cfg.labels.exit}" merged / "${cfg.labels.inReview}" / "${cfg.labels.blocked}"`);
+  const pickup = pickupLabel();
+  log.info(`labels     "${cfg.labels.entry}"${pickup ? ` + "${pickup}"` : ''} in  ->  "${cfg.labels.exit}" merged / "${cfg.labels.inReview}" / "${cfg.labels.blocked}"`);
   log.info(`base       ${cfg.branches.base}   merge ${mergeMode()}   model ${sessionModel()}   port ${appPort()}`);
   log.info(`superpowers ${superpowersPath()}`);
   // The assignee rule reads this desk's username from the same token every

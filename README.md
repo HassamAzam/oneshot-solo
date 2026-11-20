@@ -196,6 +196,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_SUPERPOWERS_PATH` | the plugin dir the two linked skills come from; default read from `~/.claude/plugins/installed_plugins.json` |
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
+| `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Loop Solo` beside oneshot's `Loop Server`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
 
 Never set `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or
 `CLAUDE_CODE_USE_*` in the conductor's shell: the session runs on your subscription, the

@@ -47,3 +47,14 @@ test('describe says why nothing was dispatched', () => {
   assert.equal(describe({ candidates: [], skipped: [] }), 'no tickets carry the entry label');
   assert.equal(describe({ candidates: [issue(1)], skipped: [{ iid: 2, why: 'x' }] }), '1 claimable, 1 skipped');
 });
+
+test('triage drops a ticket without the pickup label silently', () => {
+  const r = triage([issue(21), issue(22, { labels: ['Loop', 'Loop Solo'] })], 'me', 'Loop Solo');
+  assert.deepEqual(r.candidates.map((c) => c.iid), [22]);
+  assert.deepEqual(r.skipped, []);
+});
+
+test('triage with no pickup label takes every entry-labelled ticket as before', () => {
+  const r = triage([issue(23), issue(24, { labels: ['Loop', 'Loop Solo'] })], 'me', null);
+  assert.deepEqual(r.candidates.map((c) => c.iid), [23, 24]);
+});

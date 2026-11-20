@@ -51,8 +51,9 @@ npm start -- --once              # one tick, wait for what it dispatched, exit
 ```
 
 Label a ticket `Loop` and the next tick (≤ 60 s) claims it, unless it carries `Merged`,
-`In Review` or `Needs Human`, is assigned to someone other than this desk's GitLab user, or
-was blocked less than 30 minutes ago. One conductor per checkout: a second `npm start`
+`In Review` or `Needs Human`, is assigned to someone other than this desk's GitLab user, was
+blocked less than 30 minutes ago, or `ONESHOT_PICKUP_LABEL` is set and the ticket does not
+also carry that label. One conductor per checkout: a second `npm start`
 refuses while `state/conductor.pid` is alive.
 
 Or with no command at all: `npm run dashboard`, type the ticket number into the box at the

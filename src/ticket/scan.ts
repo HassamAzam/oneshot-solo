@@ -6,7 +6,7 @@
  * automation mode's routing, the token-budget gate. "Is this claimed" is the
  * run journal: status claimed/running under a live pid (isClaimed).
  */
-import { gitlabUsername, projectConfig } from '../lib/config.js';
+import { gitlabUsername, pickupLabel, projectConfig } from '../lib/config.js';
 import { issuesWithEntryLabel, type Issue } from '../lib/gitlab.js';
 import { isClaimed, readJournal } from '../lib/journal.js';
 import { isReachable, netState } from '../lib/reachability.js';
@@ -41,14 +41,17 @@ export async function scan(): Promise<WatchResult> {
  * or dropped silently (a teammate's). Split from scan() so a test can hand it
  * tickets without the network in front. `me` is this desk's GitLab username,
  * resolved from its own token at boot, or by a later tick when GitLab was not
- * reachable at boot (recheckIdentity).
+ * reachable at boot (recheckIdentity). `required` is the pickup label: a ticket
+ * without it is not this desk's board at all and is dropped silently, because
+ * one line per other desk's ticket every tick would bury this desk's own.
  */
-export function triage(issues: Issue[], me: string = gitlabUsername()): WatchResult {
+export function triage(issues: Issue[], me: string = gitlabUsername(), required: string | null = pickupLabel()): WatchResult {
   const L = projectConfig().labels;
   const candidates: Issue[] = [];
   const skipped: Array<{ iid: number; why: string }> = [];
 
   for (const issue of issues) {
+    if (required && !issue.labels.includes(required)) continue;
     // A human has to act on each of these first; re-claiming would only
     // repeat a run that already ended.
     const stop = [L.exit, L.inReview, L.blocked].find((l) => issue.labels.includes(l));
