@@ -127,19 +127,24 @@ export async function handleRun(body: string): Promise<{ code: number; location?
  * Whether a POST came from this dashboard. A browser names the page a form was
  * sent from in Origin (or, failing that, Referer); it must be this server,
  * reached as 127.0.0.1 or localhost, or the configured host, on its own port
- * (bound to every interface, any host the browser used is this server). No
+ * (bound to every interface: the host the browser addressed this request to). No
  * header at all is a client that is not a browser page — curl, a script — and
  * is let through: on loopback nothing else can reach it, and off loopback the
  * token has already been checked.
  */
-export function sameOrigin(h: { origin?: string; referer?: string }, port: number = PORT, host: string = HOST): boolean {
+export function sameOrigin(h: { origin?: string; referer?: string; host?: string }, port: number = PORT, host: string = HOST): boolean {
   const from = h.origin ?? h.referer;
   if (from === undefined) return true;
   try {
     const u = new URL(from);
+    if (u.protocol !== 'http:' || Number(u.port || 80) !== port) return false;
+    if (LOOPBACK.has(u.hostname)) return true;
     const anyHost = host === '0.0.0.0' || host === '::';
-    if (u.protocol !== 'http:' || (!anyHost && !LOOPBACK.has(u.hostname) && u.hostname !== host)) return false;
-    return Number(u.port || 80) === port;
+    // Bound to every interface, the page must have been served by the name the
+    // browser addressed THIS request to — which, for our own page, is the one
+    // the request's Host header carries. A foreign page sends its own Origin
+    // and cannot make the browser send a Host that matches it.
+    return u.hostname === host || (anyHost && h.host !== undefined && u.host === h.host);
   } catch {
     return false;                                     // `null` (a sandboxed frame, file://) or junk
   }

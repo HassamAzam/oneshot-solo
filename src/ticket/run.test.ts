@@ -399,11 +399,13 @@ test('carryForward leaves the earlier run\'s ticket file behind: every attempt w
 });
 
 const noForeign = async () => ({ claim: null, unknown: false });
+const noSleep = async () => {};
+const theirs = { noteId: 5, runId: 'r-theirs-1', author: 'bot', createdAt: 1 };
 
 test('a fresh claim posts exactly one claim note carrying the run id, and writes the journal claimed', async () => {
   const posted: string[] = [];
-  const r = await claimTicket(131, 'claims', {}, { foreignOwner: noForeign, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true }; } });
-  assert.ok(!('refused' in r));
+  const r = await claimTicket(131, 'claims', {}, { foreignOwner: noForeign, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true, data: { id: 1 } }; }, deleteIssueNote: async () => ({ ok: true }), sleep: noSleep });
+  assert.equal('refused' in r, false, 'expected a claim'); if ('refused' in r) throw new Error('unreachable');
   assert.equal(posted.length, 1);
   assert.match(posted[0]!, new RegExp(`claimed this ticket — run \`${r.runId}\``));
   assert.equal(readJournal(131)!.status, 'claimed');
@@ -413,22 +415,50 @@ test('a resume (journal running under a dead pid) posts no second claim note', a
   ensureRunDirs(132); writeJournal({ runId: 'r-132', iid: 132, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'running', pid: 2_000_000_000, phases: [] });
   const posted: string[] = [];
   const seen: Array<string | null> = [];
-  const r = await claimTicket(132, 't', {}, { foreignOwner: async (_iid, mine) => { seen.push(mine); return { claim: null, unknown: false }; }, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true }; } });
-  assert.ok(!('refused' in r) && r.resuming && r.runId === 'r-132');
+  const r = await claimTicket(132, 't', {}, { foreignOwner: async (_iid, mine) => { seen.push(mine); return { claim: null, unknown: false }; }, addIssueNote: async (_iid, body) => { posted.push(body); return { ok: true, data: { id: 1 } }; }, deleteIssueNote: async () => ({ ok: true }), sleep: noSleep });
+  assert.equal('refused' in r, false, 'expected a resume'); if ('refused' in r) throw new Error('unreachable');
+  assert.equal(r.resuming && r.runId === 'r-132', true);
   assert.deepEqual(seen, ['r-132'], 'the journal run id is handed over as "mine"');
   assert.deepEqual(posted, []);
 });
 
 test('a ticket with a foreign live claim is not claimed and no journal is written', async () => {
-  const r = await claimTicket(133, 't', {}, { foreignOwner: async () => ({ claim: { noteId: 5, runId: 'r-theirs-1', author: 'bot', createdAt: 1 }, unknown: false }), addIssueNote: async () => { throw new Error('must not post'); } });
-  assert.ok('refused' in r);
+  const r = await claimTicket(133, 't', {}, { foreignOwner: async () => ({ claim: theirs, unknown: false }), addIssueNote: async () => { throw new Error('must not post'); }, deleteIssueNote: async () => ({ ok: true }), sleep: noSleep });
+  assert.equal('refused' in r, true, 'expected a refusal'); if (!('refused' in r)) throw new Error('unreachable');
   assert.match(r.refused, /claimed by run r-theirs-1/);
   assert.equal(readJournal(133), null);
 });
 
 test('when the claims cannot be read the ticket is not claimed either', async () => {
-  const r = await claimTicket(134, 't', {}, { foreignOwner: async () => ({ claim: null, unknown: true }), addIssueNote: async () => { throw new Error('must not post'); } });
-  assert.ok('refused' in r);
+  const r = await claimTicket(134, 't', {}, { foreignOwner: async () => ({ claim: null, unknown: true }), addIssueNote: async () => { throw new Error('must not post'); }, deleteIssueNote: async () => ({ ok: true }), sleep: noSleep });
+  assert.equal('refused' in r, true, 'expected a refusal'); if (!('refused' in r)) throw new Error('unreachable');
   assert.match(r.refused, /claims unreadable/);
   assert.equal(readJournal(134), null);
+});
+
+test('a simultaneous older claim that lands during the settle wins: own note deleted, journal aborted, not claimed', async () => {
+  let reads = 0;
+  const deleted: number[] = [];
+  const r = await claimTicket(135, 't', {}, {
+    foreignOwner: async () => (reads++ === 0 ? { claim: null, unknown: false } : { claim: theirs, unknown: false }),
+    addIssueNote: async () => ({ ok: true, data: { id: 77 } }),
+    deleteIssueNote: async (_iid, noteId) => { deleted.push(noteId); return { ok: true }; },
+    sleep: noSleep,
+  });
+  assert.equal('refused' in r, true, 'expected a refusal'); if (!('refused' in r)) throw new Error('unreachable');
+  assert.match(r.refused, /r-theirs-1/);
+  assert.deepEqual(deleted, [77]);
+  assert.equal(readJournal(135)!.status, 'aborted');
+});
+
+test('the settle re-read is made with the new run id as mine, so its own fresh note is not foreign', async () => {
+  const mines: Array<string | null> = [];
+  const r = await claimTicket(136, 't', {}, {
+    foreignOwner: async (_iid, mine) => { mines.push(mine); return { claim: null, unknown: false }; },
+    addIssueNote: async () => ({ ok: true, data: { id: 1 } }),
+    deleteIssueNote: async () => ({ ok: true }),
+    sleep: noSleep,
+  });
+  assert.equal('refused' in r, false, 'expected a claim'); if ('refused' in r) throw new Error('unreachable');
+  assert.deepEqual(mines, [null, r.runId]);
 });

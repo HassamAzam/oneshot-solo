@@ -26,8 +26,8 @@ import { basename, join } from 'node:path';
 import {
   PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
 } from '../lib/config.js';
-import { addIssueNote, getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
-import { claimNoteBody, foreignOwner, type Claim } from '../lib/claims.js';
+import { addIssueNote, deleteIssueNote, getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
+import { claimNoteBody, foreignOwner, settleMs, type Claim } from '../lib/claims.js';
 import {
   archiveRun, ensureRunDirs, pidAlive, readJournal, recordPhase, transcriptPath, updateJournal, writeJournal,
   type HandoffRecord, type OrchestratorUsage, type RunJournal, type TokenCount,
@@ -397,9 +397,15 @@ function lastSessionId(j: RunJournal): string | undefined {
 
 export interface ClaimDeps {
   foreignOwner: (iid: number, mine: string | null) => Promise<{ claim: Claim | null; unknown: boolean }>;
-  addIssueNote: (iid: number, body: string) => Promise<{ ok: boolean }>;
+  addIssueNote: (iid: number, body: string) => Promise<{ ok: boolean; data?: { id: number } | null }>;
+  deleteIssueNote: (iid: number, noteId: number) => Promise<{ ok: boolean }>;
+  /** The settle wait after posting a claim, before the re-read. */
+  sleep: (ms: number) => Promise<void>;
 }
-const REAL_CLAIM: ClaimDeps = { foreignOwner, addIssueNote };
+const REAL_CLAIM: ClaimDeps = {
+  foreignOwner, addIssueNote, deleteIssueNote,
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+};
 
 export type ClaimResult =
   | { refused: string }
@@ -414,7 +420,10 @@ export type ClaimResult =
  * conductor on the project shares — and notes that cannot be read are "cannot
  * tell", not "nobody's": the ticket is left alone until the next tick. A
  * fresh claim posts the claim note in oneshot's format so the other conductor
- * sees it; a resume is the same run and posts nothing.
+ * sees it, then waits a settle interval and reads again: two conductors that
+ * ticked within the same seconds both saw nobody and both posted, and the rule
+ * is that the OLDER note owns the ticket. The loser deletes its note, marks its
+ * journal aborted and stands down. A resume is the same run and posts nothing.
  */
 export async function claimTicket(
   iid: number, title: string, opts: { force?: boolean } = {}, deps: ClaimDeps = REAL_CLAIM,
@@ -443,6 +452,13 @@ export async function claimTicket(
   log.phase(`#${iid} claimed as run ${runId}  ${title.slice(0, 60)}`);
   const posted = await deps.addIssueNote(iid, claimNoteBody(runId, operatorName()));
   if (!posted.ok) log.warn(`#${iid} claim note not posted — another conductor cannot see this claim`);
+  await deps.sleep(settleMs());
+  const settled = await deps.foreignOwner(iid, runId);
+  if (settled.claim) {
+    if (posted.data?.id) await deps.deleteIssueNote(iid, posted.data.id);
+    updateJournal(iid, { status: 'aborted', stoppedAt: Date.now() });
+    return { refused: `claimed by run ${settled.claim.runId} (another conductor) within the settle window — stood down` };
+  }
   return { runId, resuming: false, existing, archived };
 }
 

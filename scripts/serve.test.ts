@@ -88,9 +88,11 @@ test('authorised: no token means open; with a token only Basic auth carrying it 
   assert.equal(authorised({ headers: { authorization: 'Bearer secret' } } as never, 'secret'), false);
 });
 
-test('sameOrigin accepts the configured host as well as loopback', async () => {
+test('sameOrigin off loopback: the page must come from the host the browser addressed, read from the request', async () => {
   const { sameOrigin } = await import('./serve.js');
-  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788' }, 8788, '172.30.1.64'), true);
-  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788' }, 8788, '0.0.0.0'), true, 'bound to every interface, any host the browser used is this server');
-  assert.equal(sameOrigin({ origin: 'http://evil.example:8788' }, 8788, '127.0.0.1'), false);
+  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788', host: '172.30.1.64:8788' }, 8788, '0.0.0.0'), true);
+  assert.equal(sameOrigin({ origin: 'http://evil.example:8788', host: '172.30.1.64:8788' }, 8788, '0.0.0.0'), false, 'same port is not the same site');
+  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788', host: '172.30.1.64:8788' }, 8788, '172.30.1.64'), true);
+  assert.equal(sameOrigin({ origin: 'http://evil.example:8788', host: 'evil.example:8788' }, 8788, '172.30.1.64'), false, 'a forged Host header does not make a foreign page ours');
+  assert.equal(sameOrigin({ origin: 'http://localhost:8787', host: 'localhost:8787' }, 8787, '127.0.0.1'), true);
 });

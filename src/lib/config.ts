@@ -228,7 +228,7 @@ export function repoIdentity(): { repo: GitlabRepo | null; error: string | null 
  * wall. Comma-separated absolute paths; read-only.
  */
 export function peerStateDirs(): string[] {
-  return envOr('ONESHOT_PEER_STATE_DIRS', '').split(',').map((s) => expandPath(s.trim())).filter((s) => s !== '' && s !== ROOT);
+  return envOr('ONESHOT_PEER_STATE_DIRS', '').split(',').map((s) => expandPath(s.trim())).filter((s) => s !== '' && s !== STATE);
 }
 
 /** How this desk names itself in the claim note it posts: ONESHOT_OPERATOR, else the OS user. */

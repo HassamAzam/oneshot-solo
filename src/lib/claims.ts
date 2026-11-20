@@ -44,6 +44,12 @@ export interface Claim {
   createdAt: number;
 }
 
+/** How long a fresh claim waits for a simultaneous claimant's note to land before it counts. */
+export function settleMs(): number {
+  const n = Number(envOr('ONESHOT_CLAIM_SETTLE_MS', '15000'));
+  return Number.isFinite(n) && n >= 0 ? n : 15_000;
+}
+
 /** Past this age a claim with no stop note is presumed abandoned. */
 export function staleMs(): number {
   const h = Number(envOr('ONESHOT_CLAIM_STALE_HOURS', '24'));

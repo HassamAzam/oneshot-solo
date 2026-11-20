@@ -89,6 +89,13 @@ load_env() {
 cfg() { local v="${CFG[$1]:-}"; if is_placeholder "$v"; then printf '%s' "${2:-}"; else printf '%s' "$v"; fi; }
 one() { local v="${ONE[$1]:-}"; if is_placeholder "$v"; then printf '%s' "${2:-}"; else printf '%s' "$v"; fi; }
 
+step "Platform"
+if [ "$CHECK" = 0 ] && [ "$(id -u)" != 0 ]; then
+  die "must run as root (or with sudo) to install services" "sudo $0 ${ORIG_ARGS[*]:-}"
+fi
+[ "$CHECK" = 1 ] && [ "$(id -u)" != 0 ] && warn "not root: root-only files (the env files, Postgres, the seed) are reported, not inspected"
+ok "$( [ "$(id -u)" = 0 ] && echo root || echo "uid $(id -u), check only")"
+
 step "Env file $ENV_FILE"
 if [ ! -f "$ENV_FILE" ]; then
   if [ "$CHECK" = 1 ]; then
@@ -98,6 +105,8 @@ if [ ! -f "$ENV_FILE" ]; then
     install -m 0600 "$SELF_ROOT/deploy/solo.env.example" "$ENV_FILE"
     die "wrote a template to $ENV_FILE — fill in every REPLACE_ME, then re-run" "\$EDITOR $ENV_FILE"
   fi
+elif [ ! -r "$ENV_FILE" ]; then
+  warn "not root: $ENV_FILE is not readable — its keys are not checked"
 else
   load_env "$ENV_FILE" CFG
   perms="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")"
@@ -116,7 +125,8 @@ else
     ok "every required key is set"
   fi
 fi
-if [ -f "$ONESHOT_ENV" ]; then load_env "$ONESHOT_ENV" ONE; ok "oneshot's env read from $ONESHOT_ENV (for the collision checks)"
+if [ -r "$ONESHOT_ENV" ]; then load_env "$ONESHOT_ENV" ONE; ok "oneshot's env read from $ONESHOT_ENV (for the collision checks)"
+elif [ -f "$ONESHOT_ENV" ]; then warn "not root: $ONESHOT_ENV not readable — collision checks use oneshot's defaults"
 else need "$ONESHOT_ENV missing — oneshot is not installed on this host" "run $ONESHOT_DIR/scripts/setup-server.sh first"; fi
 
 WORK_REPO="$(cfg WORK_REPO /srv/erp-solo)"
@@ -138,13 +148,6 @@ for p in "$WORK_REPO" "$SEED" "$WT_ROOT" "$SP_PATH" "$(cfg CONTEXT_REPO "$WORK_R
   case "$p" in /*) ;; *) die "path '$p' is not absolute (systemd does not expand ~)" "use absolute paths in $ENV_FILE" ;; esac
 done
 
-# ---------------------------------------------------------------- platform
-
-step "Platform"
-if [ "$CHECK" = 0 ] && [ "$(id -u)" != 0 ]; then
-  die "must run as root (or with sudo) to install services" "sudo $0 ${ORIG_ARGS[*]:-}"
-fi
-
 # ------------------------------------------------------ oneshot prerequisites
 
 step "oneshot prerequisites (installed by $ONESHOT_DIR/scripts/setup-server.sh)"
@@ -159,7 +162,8 @@ if have psql; then ok "psql"; else need "psql missing" "$FIX_ONESHOT"; fi
 if have redis-cli && redis-cli ping 2>/dev/null | grep -q PONG; then ok "redis answers PONG"; else need "redis not running" "$FIX_ONESHOT"; fi
 if [ -f "$ONESHOT_DIR/scripts/provision-seed.cjs" ]; then ok "$ONESHOT_DIR/scripts/provision-seed.cjs (reused for the Solo seed)"
 else need "$ONESHOT_DIR/scripts/provision-seed.cjs missing" "$FIX_ONESHOT"; fi
-if [ -n "$REPO_URL" ] && printf '%s' "$REPO_URL" | grep -q '^https://' && id "$SVC_USER" >/dev/null 2>&1; then
+if [ "$(id -u)" != 0 ]; then warn "not root: git credential helper not inspected"
+elif [ -n "$REPO_URL" ] && printf '%s' "$REPO_URL" | grep -q '^https://' && id "$SVC_USER" >/dev/null 2>&1; then
   git_origin="$(printf '%s' "$REPO_URL" | sed -E 's#^(https://[^/]+).*#\1#')"
   helper="$(runuser -u "$SVC_USER" -- env HOME="$SVC_HOME" git config --global --get-all "credential.$git_origin.helper" 2>/dev/null || true)"
   case "$helper" in *git-credential-oneshot.cjs*) ok "git credential helper for $git_origin is oneshot's (same bot token answers Solo's sessions)" ;;
@@ -171,7 +175,7 @@ fi
 step "Collisions with oneshot"
 # Every port oneshot's env names, plus the webpack pair (+1000) of each Django port.
 expand_ports() {
-  local spec="$1" item lo hi
+  local spec="$1" item lo hi items
   IFS=',' read -ra items <<<"$spec"
   for item in "${items[@]}"; do
     item="${item// /}"; [ -n "$item" ] || continue
@@ -266,6 +270,13 @@ else
   else need "$PGPASS lacks the $DB_USER role — psql runs with -w and never prompts" "$FIX_ONESHOT"; fi
 fi
 
+step "Peer state dirs (ONESHOT_PEER_STATE_DIRS)"
+IFS=',' read -ra peers <<<"$(cfg ONESHOT_PEER_STATE_DIRS)"
+for peer in "${peers[@]}"; do
+  peer="${peer// /}"; [ -n "$peer" ] || continue
+  if [ -d "$peer" ]; then ok "$peer"; else warn "$peer does not exist — oneshot's quota park would not park Solo"; fi
+done
+
 step "Redis index $redis_idx"
 if have redis-cli && [[ "$redis_idx" =~ ^[0-9]+$ ]]; then
   keys="$(redis-cli -n "$redis_idx" dbsize 2>/dev/null || echo '?')"
@@ -346,7 +357,7 @@ else
   done
   if [ "$CHECK" = 0 ]; then
     [ "$changed" = 1 ] && systemctl daemon-reload
-    systemctl enable "${ENABLE[@]}" >/dev/null 2>&1 && ok "enabled ${ENABLE[*]}"
+    if systemctl enable "${ENABLE[@]}" >/dev/null 2>&1; then ok "enabled ${ENABLE[*]}"; else need "systemctl enable failed for ${ENABLE[*]}" "journalctl -xe"; fi
     if [ "$START" = 1 ]; then systemctl restart "${ENABLE[@]}" && did "(re)started ${ENABLE[*]} (the conductor only inside ONESHOT_WINDOW)"
     else ok "not started (pass --start, or: sudo systemctl start ${ENABLE[*]})"; fi
   else

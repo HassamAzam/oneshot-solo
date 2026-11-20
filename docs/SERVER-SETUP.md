@@ -145,7 +145,8 @@ Never drop `hrdb`, `hrdb_baseline` or any `oneshot_run_*`: those are oneshot's.
 **The first live run.** Pick a small ticket, add `Loop` and `Loop Solo`, open
 `http://172.30.1.64:8788/run/<iid>` and read it against the checklist in
 [HANDOFF.md](../HANDOFF.md) §The first live run. On the ticket there must be exactly one
-`Oneshot claimed this ticket — run r-… (server-1-solo)` note, and oneshot's
+`Oneshot claimed this ticket — run r-… (server-1-solo)` note (posted about
+`ONESHOT_CLAIM_SETTLE_MS`, 15 s, before the run starts), and oneshot's
 `journalctl -u oneshot-conductor` must never mention that iid.
 
 ## Rollback: stop Solo without touching oneshot
@@ -156,7 +157,18 @@ sudo systemctl disable --now oneshot-solo-conductor oneshot-solo-dashboard onesh
 
 That is the whole operational rollback: no oneshot unit, env file, database, worktree or
 port is referenced by anything Solo installed. A run in flight ends `aborted` (resumable);
-take `Loop Solo` off its ticket so nothing claims it. To remove Solo entirely, in this order:
+take `Loop Solo` off its ticket so nothing claims it.
+
+**Handing a Solo ticket to oneshot.** A Solo run that finished or blocked posted a note
+that ends its claim. An `aborted` run did not: its claim note stays live, and oneshot on
+this server (`ONESHOT_PICKUP_ANY_ASSIGNEE=1`) honours another conductor's claim however old
+until a note names the run as stopped. So before swapping `Loop Solo` for `Loop Server` on
+a ticket Solo abandoned, either let Solo finish it (`npm start -- --ticket <iid>`) or post a
+comment on the ticket reading `Oneshot stopped: handed to oneshot — run \`r-<the run id>\``
+(the run id is on the claim note and in `npm run status`). Without that line oneshot skips
+the ticket every tick with `claimed by another conductor`.
+
+To remove Solo entirely, in this order:
 
 ```sh
 sudo -u postgres psql -c 'DROP DATABASE hrdb_solo'          # never hrdb, hrdb_baseline or oneshot_run_*
