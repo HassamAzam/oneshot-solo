@@ -1,0 +1,10 @@
+# Oneshot Solo run window — starts the Solo conductor inside ONESHOT_WINDOW, stops it
+# outside. Fired every ten minutes and at boot by oneshot-solo-window.timer.
+[Unit]
+Description=Oneshot Solo run window (start/stop the Solo conductor)
+After=postgresql.service redis-server.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/oneshot-solo/solo.env
+ExecStart=/srv/oneshot-solo/scripts/window.sh apply

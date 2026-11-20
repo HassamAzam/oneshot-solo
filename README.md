@@ -81,6 +81,8 @@ run to that ledger (below, under `merge.mode`).
 
 ## Quick start
 
+On a server beside oneshot: [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md) (`scripts/setup-server-solo.sh`).
+
 You need Node ≥ 20, `claude login` done (sessions run on that subscription), the superpowers
 plugin installed (`claude plugin install superpowers` — Solo links two of its skills,
 `brainstorming` and `writing-plans`, into the agents that use them; the plugin itself is

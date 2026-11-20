@@ -1,0 +1,33 @@
+# Oneshot Solo conductor — installed by /srv/oneshot-solo/scripts/setup-server-solo.sh.
+# Runs beside oneshot-conductor.service on the same host and user; its own tree,
+# database, Redis index, ports and env file. Logs: journalctl -u oneshot-solo-conductor -f
+[Unit]
+Description=Oneshot Solo conductor (one Fable orchestrator session per GitLab ticket)
+Documentation=file:///srv/oneshot-solo/docs/SERVER-SETUP.md
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=oneshot
+Group=oneshot
+WorkingDirectory=/srv/oneshot-solo
+EnvironmentFile=/etc/oneshot-solo/solo.env
+Environment=NO_COLOR=1
+Environment=HOME=/home/oneshot
+# Outside ONESHOT_WINDOW a start is skipped, not failed; oneshot-solo-window.timer
+# starts and stops it at the window's edges.
+ExecCondition=/srv/oneshot-solo/scripts/window.sh check
+ExecStart=/usr/bin/node /srv/oneshot-solo/node_modules/tsx/dist/cli.mjs src/index.ts
+Restart=on-failure
+RestartSec=30
+# SIGTERM: stop claiming, withdraw the session (it ends `aborted`, resumable), wind up.
+# mixed sends it to the main process only, then SIGKILLs the rest of the cgroup after
+# the timeout.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=2h
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+# Applies Solo's run window every ten minutes, and two minutes after boot — the same
+# cadence as oneshot-window.timer, so both conductors stop before the 01:00 reboot.
+[Unit]
+Description=Apply the Oneshot Solo run window every ten minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00/10:00
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
