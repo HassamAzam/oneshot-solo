@@ -137,7 +137,9 @@ in flight first, marked `● running`. To drop a queued ticket, delete its file 
   time, attempts, turns, agents (handoffs), orch% (the orchestrator's share of the run's
   tokens), tokens, MR. `--json` for a script.
 - `npm run dashboard` — <http://localhost:8787> (loopback only; `ONESHOT_DASHBOARD_PORT`
-  moves it). The index lists every run, with `Handoffs` and `Orch. share` columns that are
+  moves it; `ONESHOT_DASHBOARD_HOST=0.0.0.0` binds every interface, which refuses to start
+  unless `ONESHOT_DASHBOARD_TOKEN` is set, and then every request needs Basic auth with the
+  token as the password). The index lists every run, with `Handoffs` and `Orch. share` columns that are
   live for a run in flight. `/run/<iid>` shows each attempt's **Sessions** table (below),
   where context was compacted, and the whole transcript, agents attributed.
   `/artifacts/<iid>/<file>` serves the ticket file, the ledger, the design, the plan, the
@@ -197,6 +199,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
 | `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24) |
+| `ONESHOT_DASHBOARD_PORT` / `ONESHOT_DASHBOARD_HOST` / `ONESHOT_DASHBOARD_TOKEN` | the dashboard's port (8787), bind address (default loopback) and the Basic-auth password it requires off loopback |
 | `ONESHOT_PEER_STATE_DIRS` | `state/` dirs of other conductors on this machine; their `PAUSE-QUOTA` parks this desk too |
 | `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Loop Solo` beside oneshot's `Loop Server`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
 

@@ -69,3 +69,28 @@ test('the index names the two new columns', async () => {
   const html = index();
   assert.ok(html.includes('<th>Handoffs</th>') && html.includes('<th>Orch. share</th>'));
 });
+
+test('refusalForBinding: a non-loopback host with no token is refused by name; loopback or a token is fine', async () => {
+  const { refusalForBinding } = await import('./serve.js');
+  assert.match(refusalForBinding('0.0.0.0', '')!, /ONESHOT_DASHBOARD_TOKEN/);
+  assert.equal(refusalForBinding('127.0.0.1', ''), null);
+  assert.equal(refusalForBinding('localhost', ''), null);
+  assert.equal(refusalForBinding('0.0.0.0', 'secret'), null);
+});
+
+test('authorised: no token means open; with a token only Basic auth carrying it passes', async () => {
+  const { authorised } = await import('./serve.js');
+  const basic = (pw: string): string => `Basic ${Buffer.from(`anyone:${pw}`).toString('base64')}`;
+  assert.equal(authorised({ headers: {} } as never, ''), true);
+  assert.equal(authorised({ headers: { authorization: basic('secret') } } as never, 'secret'), true);
+  assert.equal(authorised({ headers: { authorization: basic('wrong') } } as never, 'secret'), false);
+  assert.equal(authorised({ headers: {} } as never, 'secret'), false);
+  assert.equal(authorised({ headers: { authorization: 'Bearer secret' } } as never, 'secret'), false);
+});
+
+test('sameOrigin accepts the configured host as well as loopback', async () => {
+  const { sameOrigin } = await import('./serve.js');
+  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788' }, 8788, '172.30.1.64'), true);
+  assert.equal(sameOrigin({ origin: 'http://172.30.1.64:8788' }, 8788, '0.0.0.0'), true, 'bound to every interface, any host the browser used is this server');
+  assert.equal(sameOrigin({ origin: 'http://evil.example:8788' }, 8788, '127.0.0.1'), false);
+});

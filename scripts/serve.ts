@@ -25,6 +25,7 @@
  * Importing this module starts nothing: the server is created and bound only
  * when the file is run as the entry point, so a test can import rows().
  */
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
@@ -35,6 +36,36 @@ import { buildReportModel, renderHtml } from '../src/lib/report.js';
 import { allRuns, fmtDuration, fmtTokens, type RunSummary } from '../src/lib/telemetry.js';
 
 const PORT = Number(envOr('ONESHOT_DASHBOARD_PORT', '8787'));
+/** Loopback unless told otherwise; off loopback a token is required (refusalForBinding). */
+const HOST = envOr('ONESHOT_DASHBOARD_HOST', '127.0.0.1');
+const TOKEN = envOr('ONESHOT_DASHBOARD_TOKEN');
+
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * Why the server must not start: a host other than loopback with no token
+ * would serve run journals — which carry whatever a failing session quoted
+ * into its error text — to the whole network. Null when the binding is fine.
+ */
+export function refusalForBinding(host: string, token: string): string | null {
+  if (LOOPBACK.has(host) || token !== '') return null;
+  return `ONESHOT_DASHBOARD_HOST=${host} is not loopback and ONESHOT_DASHBOARD_TOKEN is unset — refusing to listen off loopback without a token`;
+}
+
+/**
+ * Whether a request may be served. No token configured means open — the
+ * server is on loopback then. With one, every request must carry it as the
+ * password of a Basic auth header (any user name); compared in constant time.
+ */
+export function authorised(req: Pick<IncomingMessage, 'headers'>, token: string): boolean {
+  if (token === '') return true;
+  const h = req.headers.authorization;
+  if (typeof h !== 'string' || !h.startsWith('Basic ')) return false;
+  const decoded = Buffer.from(h.slice(6), 'base64').toString('utf8');
+  const given = decoded.slice(decoded.indexOf(':') + 1);
+  const a = Buffer.from(given); const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 /** Every run we can show, live and archived, newest first — the list `npm run status` prints. */
 export function rows(): RunSummary[] {
@@ -95,16 +126,19 @@ export async function handleRun(body: string): Promise<{ code: number; location?
 /**
  * Whether a POST came from this dashboard. A browser names the page a form was
  * sent from in Origin (or, failing that, Referer); it must be this server,
- * reached as 127.0.0.1 or localhost on its own port. No header at all is a
- * client on this machine that is not a browser page — curl, a script — and is
- * let through: the server is bound to loopback, so nothing else can reach it.
+ * reached as 127.0.0.1 or localhost, or the configured host, on its own port
+ * (bound to every interface, any host the browser used is this server). No
+ * header at all is a client that is not a browser page — curl, a script — and
+ * is let through: on loopback nothing else can reach it, and off loopback the
+ * token has already been checked.
  */
-export function sameOrigin(h: { origin?: string; referer?: string }, port: number = PORT): boolean {
+export function sameOrigin(h: { origin?: string; referer?: string }, port: number = PORT, host: string = HOST): boolean {
   const from = h.origin ?? h.referer;
   if (from === undefined) return true;
   try {
     const u = new URL(from);
-    if (u.protocol !== 'http:' || (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost')) return false;
+    const anyHost = host === '0.0.0.0' || host === '::';
+    if (u.protocol !== 'http:' || (!anyHost && !LOOPBACK.has(u.hostname) && u.hostname !== host)) return false;
     return Number(u.port || 80) === port;
   } catch {
     return false;                                     // `null` (a sandboxed frame, file://) or junk
@@ -280,6 +314,10 @@ function main(): void {
       res.end(body);
     };
     const fail = (err: unknown): void => send(500, `<pre>${esc((err as Error).message)}</pre>`);
+    if (!authorised(req, TOKEN)) {
+      res.writeHead(401, { 'www-authenticate': 'Basic realm="oneshot-solo"', 'content-type': 'text/plain', 'cache-control': 'no-store' });
+      return res.end('Unauthorized');
+    }
 
     // Only a POST changes anything; `GET /run` is not a route.
     if (req.method === 'POST') {
@@ -322,13 +360,15 @@ function main(): void {
     }
   });
 
-  // Loopback, explicitly. `listen(PORT)` with no host binds every interface, so
+  // Loopback by default, explicitly. `listen(PORT)` with no host binds every interface, so
   // the page was reachable from any machine on the network while the banner
   // promised localhost — and it renders run journals, which carry whatever a
   // failing session quoted into its own error text. Verified once from a LAN
   // address: 200, with the pinned ONESHOT_TEST_LOGIN password in the body.
-  server.listen(PORT, '127.0.0.1', () => {
-    console.log(`\n  Oneshot dashboard  →  http://localhost:${PORT}\n`);
+  const refusal = refusalForBinding(HOST, TOKEN);
+  if (refusal) { console.error(refusal); process.exit(1); }
+  server.listen(PORT, HOST, () => {
+    console.log(`\n  Oneshot dashboard  →  http://${LOOPBACK.has(HOST) ? 'localhost' : HOST}:${PORT}${TOKEN ? '  (Basic auth: any user, the token as password)' : ''}\n`);
     console.log('  Lists every run. Click a ticket for its attempts, checkpoints');
     console.log('  and transcript. Type a ticket number and press Run to queue it');
     console.log('  for the conductor. Refresh for current state.');
