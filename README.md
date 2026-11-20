@@ -197,6 +197,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
 | `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
 | `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24) |
+| `ONESHOT_PEER_STATE_DIRS` | `state/` dirs of other conductors on this machine; their `PAUSE-QUOTA` parks this desk too |
 | `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Loop Solo` beside oneshot's `Loop Server`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
 
 Never set `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or
@@ -284,7 +285,9 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
   again; it does not restart that run. Swap `Needs Human` back for `Loop` and the ticket
   carries on from its ledger, the handoff that stopped dispatched again. `PAUSE-QUOTA` (a
   subscription usage limit; clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are
-  the conductor's own.
+  the conductor's own. With `ONESHOT_PEER_STATE_DIRS` set, another conductor's
+  `PAUSE-QUOTA` in one of those directories parks this desk too, read-only: one
+  subscription is one wall.
 - **Claims across conductors.** A fresh claim posts `Oneshot claimed this ticket — run \`r-…\`
   (<operator>)` on the ticket, the phrase oneshot's own conductors read, and before claiming Solo
   reads the ticket's notes for another conductor's live claim (oldest live claim owns the

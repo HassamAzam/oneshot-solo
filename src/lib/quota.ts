@@ -9,7 +9,8 @@
  * until it passes.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { PAUSE_QUOTA, STATE } from './config.js';
+import { join } from 'node:path';
+import { PAUSE_QUOTA, STATE, peerStateDirs } from './config.js';
 import { log } from './log.js';
 
 /**
@@ -66,9 +67,14 @@ export function parseResetMs(text: string): number | null {
   return target.getTime();
 }
 
+export interface QuotaPark {
+  until: number;
+  /** 'self' for this desk's own park, else the peer state dir whose park it is. */
+  owner: 'self' | string;
+}
+
 /**
- * When the machine's own quota park ends (epoch ms), or null when it is not in
- * force.
+ * This desk's own quota park, when it is in force (epoch ms), or null.
  *
  * The park is self-clearing, and that self-clearing is entirely carried by
  * `until` inside the file. So a file that cannot be parsed — truncated by a
@@ -81,7 +87,7 @@ export function parseResetMs(text: string): number | null {
  * a real limit re-parks on the next session that hits one. state/PAUSE — the
  * human kill switch — is a different file and is never touched here.
  */
-export function quotaParked(): number | null {
+function ownPark(): number | null {
   if (!existsSync(PAUSE_QUOTA)) return null;
   try {
     const p = JSON.parse(readFileSync(PAUSE_QUOTA, 'utf8')) as { until?: number };
@@ -107,6 +113,35 @@ export function quotaParked(): number | null {
     }
     return null;
   }
+}
+
+/**
+ * A peer conductor's park, read and never written: its expiry is its own
+ * business, and a corrupt or expired file there is simply not a park.
+ */
+function peerPark(dir: string): number | null {
+  try {
+    const p = JSON.parse(readFileSync(join(dir, 'PAUSE-QUOTA'), 'utf8')) as { until?: number };
+    return typeof p.until === 'number' && Number.isFinite(p.until) && p.until > Date.now() ? p.until : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The park in force for this desk — its own, or a peer's on the same
+ * subscription (ONESHOT_PEER_STATE_DIRS) — whichever ends first; null when
+ * none is. A limit is the account's: a peer that has hit it means the next
+ * session here would die against the same wall.
+ */
+export function quotaParked(): QuotaPark | null {
+  let best: QuotaPark | null = null;
+  const consider = (until: number | null, owner: string): void => {
+    if (until !== null && (best === null || until < best.until)) best = { until, owner };
+  };
+  consider(ownPark(), 'self');
+  for (const dir of peerStateDirs()) consider(peerPark(dir), dir);
+  return best;
 }
 
 /**

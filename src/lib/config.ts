@@ -222,6 +222,15 @@ export function repoIdentity(): { repo: GitlabRepo | null; error: string | null 
 
 // ------------------------------------------------------------------ session
 
+/**
+ * ONESHOT_PEER_STATE_DIRS: the state/ directories of other conductors on this
+ * machine whose PAUSE-QUOTA parks are this desk's too — one subscription, one
+ * wall. Comma-separated absolute paths; read-only.
+ */
+export function peerStateDirs(): string[] {
+  return envOr('ONESHOT_PEER_STATE_DIRS', '').split(',').map((s) => expandPath(s.trim())).filter((s) => s !== '' && s !== ROOT);
+}
+
 /** How this desk names itself in the claim note it posts: ONESHOT_OPERATOR, else the OS user. */
 export function operatorName(): string {
   const explicit = envOr('ONESHOT_OPERATOR');

@@ -160,9 +160,10 @@ async function tick(): Promise<void> {
     log.warn('paused (state/PAUSE) — not claiming');
     return;
   }
-  const parkedUntil = quotaParked();
-  if (parkedUntil) {
-    log.warn(`parked after a subscription usage limit until ${new Date(parkedUntil).toLocaleTimeString()} — not claiming`);
+  const park = quotaParked();
+  if (park) {
+    const whose = park.owner === 'self' ? 'this desk' : `peer ${park.owner}`;
+    log.warn(`parked after a subscription usage limit (${whose}) until ${new Date(park.until).toLocaleTimeString()} — not claiming`);
     return;
   }
 
