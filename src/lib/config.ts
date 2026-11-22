@@ -457,6 +457,8 @@ export function projectSessionEnv(): Record<string, string> {
 }
 
 export function runDir(iid: number): string { return join(RUNS, String(iid)); }
+/** The per-run evals record (src/lib/evalsrecord.ts), beside run.json. */
+export function evalsFile(iid: number): string { return join(runDir(iid), 'evals.json'); }
 export function artifactDir(iid: number): string { return join(runDir(iid), 'artifacts'); }
 export function transcriptDir(iid: number): string { return join(runDir(iid), 'transcripts'); }
 
