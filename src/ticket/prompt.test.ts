@@ -218,3 +218,20 @@ test('solo-reproduce is told to report inconclusive itself when it has no eviden
   assert.ok(!repro.includes('is treated as'), 'no claim that something downstream reclassifies the verdict');
   assert.ok(repro.includes("a 'not-reproduced' with no screenshot file to name as evidence is not one: report 'inconclusive' yourself"));
 });
+
+test('the contracts the stage evals grade are stated to the agents and exported for the graders', async () => {
+  const { CRITERION_RE, DESIGN_HEADINGS, EVAL_FAILED_PREFIX, EVAL_NOTES_HEADING, NO_CRITERIA, STEP_HEADING_RE, TESTS_LINE_RE } = await import('./prompt.js');
+  const agents = stageAgents(ctx);
+  assert.ok(agents['solo-design'].prompt.includes('AC-1'), 'the design numbers its criteria');
+  assert.ok(agents['solo-design'].prompt.includes(NO_CRITERIA), 'and says what a ticket with none looks like');
+  assert.ok(agents['solo-plan'].prompt.includes('## Step <n> — <title>') && agents['solo-plan'].prompt.includes('covers:'), 'the plan step index');
+  assert.ok(agents['solo-cases'].prompt.includes('`covers`'), 'cases carry covers');
+  assert.ok(agentFacts(ctx, 'backend-agent').includes('<passed | failed | pre-existing>'), 'the tests: line has a fixed leading token');
+  const o = orchestratorPrompt(ctx);
+  assert.ok(o.includes(EVAL_FAILED_PREFIX.trim()) && o.includes('at most once for any reason'), 'the eval retry rule and the one-retry ceiling');
+  assert.ok(agents['solo-mr'].prompt.includes(EVAL_NOTES_HEADING) && agents['solo-mr'].prompt.includes('evalNotes') && /Eval notes[^.]*not[^.]*openFindings/s.test(agents['solo-mr'].prompt), 'Eval notes are not open findings');
+  assert.deepEqual([...DESIGN_HEADINGS], ['Acceptance criteria', 'Code path', 'UI path', 'Blast radius', 'Unknowns']);
+  assert.ok(STEP_HEADING_RE.test('## Step 3 — Add the column') && !STEP_HEADING_RE.test('### Step 3 — Add the column'));
+  assert.ok(CRITERION_RE.test('1. AC-1 the list shows part-time staff') && CRITERION_RE.test('- AC-2 x') && !CRITERION_RE.test('1. The user sees the list'));
+  assert.ok(TESTS_LINE_RE.test('tests: passed 12') && TESTS_LINE_RE.test('tests: pre-existing — 1 fails on origin/dev too') && !TESTS_LINE_RE.test('tests: 12 passed'));
+});

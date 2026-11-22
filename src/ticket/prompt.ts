@@ -15,6 +15,22 @@ import { isImplementAgent, type StageAgent } from './roster.js';
 
 export interface PromptContext { iid: number; branch: string; worktree: string; artifactsDir: string; port: number; labels: string[]; attempt: number; previousAttempt: boolean }
 
+/**
+ * The contracts the stage evals grade (src/ticket/evals.ts), stated here once so
+ * the agent that writes a file and the grader that reads it hold the same words.
+ */
+export const DESIGN_HEADINGS = ['Acceptance criteria', 'Code path', 'UI path', 'Blast radius', 'Unknowns'] as const;
+/** One item of the design's Acceptance criteria list: a numbered or bulleted item that begins with its id. */
+export const CRITERION_RE = /^\s*(?:[-*]|\d+\.)\s*(AC-\d+)\b/;
+export const NO_CRITERIA = 'AC-0 — none stated';
+/** A plan step's heading; the three index lines that follow it are STEP_INDEX_LINES. */
+export const STEP_HEADING_RE = /^## Step (\d+) — (.+)$/;
+export const STEP_INDEX_LINES = ['layer', 'files', 'covers'] as const;
+/** An implement report's tests line: its first word is the verdict. */
+export const TESTS_LINE_RE = /^tests:\s*(passed|failed|pre-existing)\b/i;
+export const EVAL_FAILED_PREFIX = 'eval: failed — ';
+export const EVAL_NOTES_HEADING = 'Eval notes';
+
 const baseBranch = (): string => projectConfig().branches.base;
 
 export function ticketBlock(t: Ticket): string {
@@ -153,6 +169,9 @@ where it survives a context compaction.
 
 - Read the description AND every comment. Acceptance criteria are routinely amended in a
   comment rather than the description.
+- Your **Acceptance criteria** section is a numbered list whose items begin \`AC-1\`, \`AC-2\`, …
+  in document order — \`1. AC-1 <the criterion>\`. Every later stage cites a criterion by that
+  id and nothing else. A ticket that states none has the single item \`1. ${NO_CRITERIA}\`.
 - Open EVERY document listed under the ticket's documents, in full. An attached spec, sheet or
   PDF is part of the ticket: a requirement or an expected figure that only appears there is
   still a requirement — list it under **Acceptance criteria** and name the document it came
@@ -233,6 +252,11 @@ const PLAN_RULES = (c: PromptContext): string => {
 The plan in \`${c.artifactsDir}/${c.iid}-plan.md\` is one an engineer could follow without
 re-deriving the research. These rules bind it.
 
+- Every step is \`## Step <n> — <title>\` followed, before anything else, by three lines:
+  \`layer: <layer>\`, \`files: <path>, <path>\` and \`covers: AC-<n>, AC-<n>\` (the design's
+  criteria this step serves; \`covers: none\` for a step that serves none directly, such as a
+  migration). The \`writing-plans\` skill shapes the rest of the step; these four lines are the
+  index the implement agents and the conductor read.
 - The prior art is already in the design file, under **Code path**, each entry prefixed with
   its kind (\`callable:\`, \`mirror:\`, \`duplicate:\`, \`fragment:\`, \`constant:\`,
   \`test-sibling:\`). Do not run that search again — CONFIRM it. A recorded \`file:line\` is a
@@ -345,8 +369,9 @@ them into the MR's verification section. A skipped pass and a clean pass must no
 
 Write the list to \`${c.artifactsDir}/cases.json\` before anything is run. The file is a
 top-level JSON array and nothing wraps it. Each case is one object with
-a string \`id\` and a string \`title\`, then \`passes\`, \`blast\` (high / medium / low),
-\`precondition\`, \`steps\` and \`expected\`. You leave \`verdict\` and \`note\` out:
+a string \`id\` and a string \`title\`, then \`covers\` (the design's \`AC-<n>\` ids this case
+checks, as an array of strings; \`[]\` when the design says \`${NO_CRITERIA}\`), \`passes\`, \`blast\`
+(high / medium / low), \`precondition\`, \`steps\` and \`expected\`. You leave \`verdict\` and \`note\` out:
 \`solo-verify\` adds them as each case settles — \`verdict\`
 exactly one of \`pass\`, \`fail\`, \`blocked\`, \`skipped\`, lower-case, and
 \`note\`, a string. The conductor reads the verdicts from this file by those exact words, so
@@ -808,6 +833,8 @@ For any other agent in rules 1–3, 5, 7 and 8, a report with a \`could not:\` l
 
 **A report that lacks the lines a rule reads** — a plan report with no \`step\` line, a verify report with no counts — is a failed handoff: dispatch it once more, naming the missing lines; a second one → finish \`blocked\`, naming them. A fix handoff and a review keep their own rules above.
 
+**A report followed by one or more \`${EVAL_FAILED_PREFIX}…\` lines** is a stage that did not meet its contract. Dispatch the same agent once more, with those lines added to its brief. If the second report also carries \`eval: failed\` lines, carry on as if it had passed; the lines go to \`solo-mr\` for the merge request's **${EVAL_NOTES_HEADING}** heading, which is not **Left open**. Where an \`eval: failed\` line and one of the rules above describe the same report, the rule above decides. A dispatch is retried at most once for any reason: the budgets do not stack.
+
 **A ticket that comes back** starts from a digest of its earlier run, given in your first message, instead of from rule 1. The digest lists every handoff so far and marks where the earlier run ended with a line that begins \`— the earlier run\`. With no handoff after the mark, the ticket has only just come back: the last handoff in the digest is dispatched again unless its report — or, for an implement step, its \`git:\` lines — shows it finished, then the rules carry on from there; when the earlier run stopped on a handoff's own line — a \`verdict: not-reproduced\`, a \`could not:\` — that handoff is dispatched again first, because the person who sent the ticket back has answered it; when the earlier run had finished, the run starts again at rule 6. With handoffs after the mark, this run is already under way: carry on from the last of them, dispatching it again unless it finished. A digest with no mark is an earlier attempt of this same run: carry on from its last handoff the same way. Fix rounds are counted afresh.
 
 Nothing waits on a human. A question an agent has becomes an \`assumed:\` line (carried by the ledger into the MR) or a \`could not:\` line (the retry rule).
@@ -1002,13 +1029,17 @@ every time:
   verified, and what a reviewer should look at first.
 - \`assumptions\`: each load-bearing assumption, as written under **Assumptions** in the MR.
 - \`regressions\`: each pre-existing failure, word for word as in the MR description.
+- \`evalNotes\`: every \`eval: failed\` line in the ledger that no later report of the same
+  agent answered with no such line — the stage grades the conductor could not get repaired —
+  verbatim. They go in the MR under **${EVAL_NOTES_HEADING}** and in this key; they are not
+  **Left open** and never in \`openFindings\`: an eval note does not hold the merge.
 - \`openFindings\`: each \`Left open:\` line of your brief, verbatim,
   plus one \`[BLOCKER]\` line for each mismatch your own checks found, exactly as you wrote it
   under **Left open** in the MR.
   The conductor refuses to merge while \`openFindings\` is not empty, and that is the only
   thing that holds a change known to be broken.
 
-\`assumptions\`, \`regressions\` and \`openFindings\` are JSON arrays of strings, \`[]\` when
+\`assumptions\`, \`regressions\`, \`evalNotes\` and \`openFindings\` are JSON arrays of strings, \`[]\` when
 there are none. Never leave a key out: the conductor holds the merge when \`openFindings\` is
 missing or is not a list of strings.
 
@@ -1069,7 +1100,7 @@ const REPORT_ROWS: Record<string, string[]> = {
   'solo-mr': ['`mr: !<iid> <url>`'],
 };
 
-const IMPLEMENT_REPORT = ['`commit: <sha> <subject>` — one per commit', '`lint: <clean, or what it printed>`', '`tests: <n passed, or the failure>`'];
+const IMPLEMENT_REPORT = ['`commit: <sha> <subject>` — one per commit', '`lint: <clean, or what it printed>`', '`tests: <passed | failed | pre-existing> <detail>` — the first word is the verdict: `passed 12`, `failed <what>`, or `pre-existing <what also fails on the base branch>`'];
 
 const runFacts = (c: PromptContext, agentType: string): string => {
   const f = artifactFiles(c.artifactsDir, c.iid);
