@@ -204,6 +204,7 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_DASHBOARD_PORT` / `ONESHOT_DASHBOARD_HOST` / `ONESHOT_DASHBOARD_TOKEN` | the dashboard's port (8787), bind address (default loopback) and the Basic-auth password it requires off loopback |
 | `ONESHOT_PEER_STATE_DIRS` | `state/` dirs of other conductors on this machine; their `PAUSE-QUOTA` parks this desk too |
 | `ONESHOT_PICKUP_LABEL` | a second label a ticket must also carry for this desk to work it (e.g. `Oneshot Solo` beside oneshot's `Oneshot`); a ticket without it is dropped silently. Doctor checks it exists. Unset = `Loop` alone |
+| `ONESHOT_PICKUP_ANY_ASSIGNEE` | `1` takes a labelled ticket whoever it is assigned to (a server whose bot account is never the assignee); unset = only unassigned tickets or ones assigned to this desk's account |
 
 Never set `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or
 `CLAUDE_CODE_USE_*` in the conductor's shell: the session runs on your subscription, the

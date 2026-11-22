@@ -159,3 +159,12 @@ test('requiredLabels lists the pickup label when set', async () => {
   assert.deepEqual(names, ['Loop', 'Merged', 'In Review', 'Needs Human', 'Oneshot Solo']);
   delete process.env.ONESHOT_PICKUP_LABEL;
 });
+
+test('pickupAnyAssignee is on for 1/true/yes and off otherwise', async () => {
+  const { pickupAnyAssignee } = await import('./config.js');
+  for (const [v, want] of [['1', true], ['true', true], ['YES', true], ['', false], ['0', false], ['no', false]] as const) {
+    process.env.ONESHOT_PICKUP_ANY_ASSIGNEE = v;
+    assert.equal(pickupAnyAssignee(), want, `value ${JSON.stringify(v)}`);
+  }
+  delete process.env.ONESHOT_PICKUP_ANY_ASSIGNEE;
+});

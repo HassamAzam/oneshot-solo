@@ -6,7 +6,7 @@
  * automation mode's routing, the token-budget gate. "Is this claimed" is the
  * run journal: status claimed/running under a live pid (isClaimed).
  */
-import { gitlabUsername, pickupLabel, projectConfig } from '../lib/config.js';
+import { gitlabUsername, pickupAnyAssignee, pickupLabel, projectConfig } from '../lib/config.js';
 import { foreignOwner, type Claim } from '../lib/claims.js';
 import { issuesWithEntryLabel, type Issue } from '../lib/gitlab.js';
 import { isClaimed, readJournal } from '../lib/journal.js';
@@ -45,8 +45,10 @@ export async function scan(): Promise<WatchResult> {
  * reachable at boot (recheckIdentity). `required` is the pickup label: a ticket
  * without it is not this desk's board at all and is dropped silently, because
  * one line per other desk's ticket every tick would bury this desk's own.
+ * `anyAssignee` (ONESHOT_PICKUP_ANY_ASSIGNEE) waives the assignee check: on a shared
+ * server the opt-in label is the consent and the bot account is never the assignee.
  */
-export function triage(issues: Issue[], me: string = gitlabUsername(), required: string | null = pickupLabel()): WatchResult {
+export function triage(issues: Issue[], me: string = gitlabUsername(), required: string | null = pickupLabel(), anyAssignee: boolean = pickupAnyAssignee()): WatchResult {
   const L = projectConfig().labels;
   const candidates: Issue[] = [];
   const skipped: Array<{ iid: number; why: string }> = [];
@@ -60,7 +62,7 @@ export function triage(issues: Issue[], me: string = gitlabUsername(), required:
       skipped.push({ iid: issue.iid, why: `carries ${stop}` });
       continue;
     }
-    if (issue.assignees.length > 0) {
+    if (issue.assignees.length > 0 && !anyAssignee) {
       // The account that claims the ticket is the account that will comment,
       // push and merge on it, so an assigned ticket must be assigned to it.
       if (!me) {

@@ -68,3 +68,13 @@ test('withoutForeign moves a candidate another conductor has claimed into skippe
   assert.match(r.skipped.find((s) => s.iid === 41)!.why, /claimed by run r-theirs-1 \(another conductor\)/);
   assert.match(r.skipped.find((s) => s.iid === 42)!.why, /claims unreadable/);
 });
+
+test('triage with any-assignee pickup takes a ticket assigned to someone else, and still refuses stop labels', () => {
+  const theirs = issue(31, { labels: ['Loop', 'Oneshot Solo'], assignees: [{ username: 'a.colleague' }] });
+  const stopped = issue(32, { labels: ['Loop', 'Oneshot Solo', 'In Review'], assignees: [{ username: 'a.colleague' }] });
+  const r = triage([theirs, stopped], 'me', 'Oneshot Solo', true);
+  assert.deepEqual(r.candidates.map((c) => c.iid), [31]);
+  assert.deepEqual(r.skipped.map((s) => s.iid), [32]);
+  const strict = triage([theirs], 'me', 'Oneshot Solo', false);
+  assert.deepEqual(strict.candidates, []);
+});

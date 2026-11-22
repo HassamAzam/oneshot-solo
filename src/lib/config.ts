@@ -176,6 +176,14 @@ export function pickupLabel(): string | null {
   return envOr('ONESHOT_PICKUP_LABEL').trim() || null;
 }
 
+/**
+ * ONESHOT_PICKUP_ANY_ASSIGNEE: take a ticket whoever it is assigned to. On a shared
+ * server the opt-in label is the consent and the bot account is never the assignee.
+ */
+export function pickupAnyAssignee(): boolean {
+  return ['1', 'true', 'yes'].includes(envOr('ONESHOT_PICKUP_ANY_ASSIGNEE').trim().toLowerCase());
+}
+
 /** project.json `merge.mode`, unless ONESHOT_MERGE says `auto` or `manual`. */
 export function mergeMode(): 'auto' | 'manual' {
   const o = envOr('ONESHOT_MERGE', '').trim().toLowerCase();
