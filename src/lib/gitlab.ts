@@ -120,11 +120,27 @@ export function getIssue(iid: number): Promise<GitlabResult<Issue>> {
 /** Open issues carrying the entry label, oldest-updated first (rough FIFO), one page of 50. */
 export async function issuesWithEntryLabel(): Promise<GitlabResult<Issue[]>> {
   const label = encodeURIComponent(projectConfig().labels.entry);
-  return call<Issue[]>(
-    'GET',
-    `/projects/${projectId()}/issues?state=opened&labels=${label}&per_page=50&order_by=updated_at&sort=asc`,
-  );
+  const all: Issue[] = [];
+  let last: GitlabResult<Issue[]> | null = null;
+  for (let page = 1; page <= ENTRY_LABEL_MAX_PAGES; page++) {
+    last = await call<Issue[]>(
+      'GET',
+      `/projects/${projectId()}/issues?state=opened&labels=${label}&per_page=${ENTRY_LABEL_PAGE}&page=${page}&order_by=updated_at&sort=asc`,
+    );
+    if (!last.ok || !last.data) return { ...last, data: null };
+    all.push(...last.data);
+    if (last.data.length < ENTRY_LABEL_PAGE) break;
+  }
+  return { ...(last as GitlabResult<Issue[]>), data: all };
 }
+
+/**
+ * The entry-label scan reads every page: a freshly labelled ticket is the newest-updated
+ * and so the last in the list, which one page would cut off once the project carries
+ * more entry-labelled tickets than a page holds.
+ */
+const ENTRY_LABEL_PAGE = 100;
+const ENTRY_LABEL_MAX_PAGES = 20;
 
 /**
  * Issues carrying `label` (exact name) — or, given several, carrying ALL of
