@@ -243,9 +243,9 @@ export function assembleResult(
     ...(raw.regressions === undefined || isStringList(raw.regressions) ? [] : [UNKNOWN_REGRESSIONS]),
     ...onRecord,
   ];
-  const { summary, mrIid, mrUrl, assumptions, regressions, openFindings } = file;
+  const { summary, mrIid, mrUrl, assumptions, regressions, openFindings, evalNotes } = file;
   return {
-    result: { summary, ...(mrIid !== undefined ? { mrIid } : {}), ...(mrUrl !== undefined ? { mrUrl } : {}), cases, assumptions, regressions, openFindings },
+    result: { summary, ...(mrIid !== undefined ? { mrIid } : {}), ...(mrUrl !== undefined ? { mrUrl } : {}), cases, assumptions, regressions, openFindings, evalNotes },
     problems,
   };
 }

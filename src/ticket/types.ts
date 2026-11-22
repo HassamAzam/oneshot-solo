@@ -8,6 +8,8 @@ export interface TicketCase { id: string; title: string; verdict: 'pass' | 'fail
 export interface TicketResult {
   summary: string; blocked?: string | null; branch?: string; mrIid?: number; mrUrl?: string;
   cases?: TicketCase[]; assumptions?: string[]; regressions?: string[]; openFindings?: string[];
+  /** Stage grades the conductor could not get repaired; said on the MR and the ticket, never a hold on the merge. */
+  evalNotes?: string[];
 }
 
 /** What the orchestrator session returns: only whether the run finished. Everything else is read from the files the agents wrote. */

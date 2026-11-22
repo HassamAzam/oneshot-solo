@@ -191,3 +191,11 @@ test('a blocked finish whose stop note throws records why, but stays non-termina
   assert.equal(j.status, 'running');
   assert.equal(j.blockedWhy, 'needs a schema decision');
 });
+
+test('the done note carries the eval notes as their own bullets', async () => {
+  fresh(21); const { calls, d } = deps();
+  await finish(21, 'r-1', { kind: 'done', mr, result: { ...ok, evalNotes: ['verify: C3 has a verdict and no note'] }, problems: [] }, d as never);
+  const note = String(calls.find(([k]) => k === 'note')![1]);
+  assert.match(note, /Eval notes:\n- verify: C3 has a verdict and no note/);
+  assert.ok(calls.some(([k]) => k === 'merge'), 'and the merge still happens');
+});

@@ -64,7 +64,7 @@ test('a finished run is assembled from cases.json and the result file', () => {
   const a = assembleResult(run({ 'cases.json': CASES, '7-result.json': RESULT }), 7, { outcome: 'finished' });
   assert.deepEqual(a.result, {
     summary: 'Built X.', mrIid: 12, mrUrl: 'https://g/-/merge_requests/12', assumptions: ['a1'],
-    regressions: ['TC9: pre-existing: flake'], openFindings: ['[BLOCKER] apps/a.py:3 — missing permission check'],
+    regressions: ['TC9: pre-existing: flake'], openFindings: ['[BLOCKER] apps/a.py:3 — missing permission check'], evalNotes: [],
     cases: [
       { id: 'TC1', title: 'happy', verdict: 'pass', note: 'ok' },
       { id: 'TC2', title: 'edge', verdict: 'skipped', note: 'no verdict recorded' },
@@ -310,4 +310,11 @@ test('parseResultFile reads evalNotes as an optional string list and ignores a w
   assert.deepEqual(parseResultFile({ summary: 's', evalNotes: ['verify: C3 has no note'] })!.evalNotes, ['verify: C3 has no note']);
   assert.deepEqual(parseResultFile({ summary: 's', evalNotes: 'nope' })!.evalNotes, []);
   assert.deepEqual(parseResultFile({ summary: 's' })!.evalNotes, []);
+});
+
+test('a finished run carries the result file\'s evalNotes, and they are not problems', () => {
+  const withNotes = JSON.stringify({ ...JSON.parse(RESULT), openFindings: [], evalNotes: ['verify: C3 has a verdict and no note'] });
+  const a = assembleResult(run({ 'cases.json': CASES, '7-result.json': withNotes }), 7, { outcome: 'finished' });
+  assert.deepEqual(a.result.evalNotes, ['verify: C3 has a verdict and no note']);
+  assert.ok(!a.problems.some((p) => /eval/i.test(p)));
 });

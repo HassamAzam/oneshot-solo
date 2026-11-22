@@ -149,6 +149,7 @@ export async function finish(iid: number, runId: string, outcome: Outcome, deps:
     casesLine(result),
     bullets('Assumptions:', result.assumptions),
     bullets('Regressions (not caused by this change):', result.regressions),
+    bullets('Eval notes:', result.evalNotes),
     `Run \`${runId}\`, ${dur(elapsed)}.`,
     `<!-- oneshot:${merged ? 'merged' : 'note'}:${runId} -->`,
   ].filter((s) => s !== '').join('\n\n');

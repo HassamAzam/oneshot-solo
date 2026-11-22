@@ -136,3 +136,7 @@ test('mergeGate under manual never merges, and says what auto would have done', 
     assert.match(refused.why, /regression\(s\) not listed in the MR: pre-existing flake$/);
   }
 });
+
+test('mergeGate: eval notes never hold the merge', () => {
+  assert.equal(mergeGate({ ...ok, evalNotes: ['verify: C3 has a verdict and no note'] }, mr, [], 'auto').merge, true);
+});
