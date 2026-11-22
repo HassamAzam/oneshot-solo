@@ -48,7 +48,62 @@ function base(): string { return gitlabRepo().apiUrl; }
  * alongside it to go stale. The number, where something genuinely needs it, is
  * asked of GitLab: see resolvedProjectId().
  */
-function projectId(): string { return encodeURIComponent(gitlabRepo().project); }
+function projectSegment(): string { return encodeURIComponent(gitlabRepo().project); }
+
+/**
+ * How this process addresses the project: by path until that is PROVEN not to
+ * work, then by the numeric id GitLab gave us for the path we configured.
+ *
+ * Path is the default and the preferred form. The fallback exists because
+ * something in front of a GitLab can decode `%2F` into a real slash, leaving
+ * GitLab routing `/projects/group/project`, which matches no route at all.
+ * Measured on gitlab.arbisoft.com, where every project call by path 404s while
+ * the same call by id answers 200.
+ */
+let addressing: 'path' | number = 'path';
+let warnedUnresolvable = false;
+/** The project's numeric id once GitLab has told us, however we came to ask. */
+let numericId: number | null = null;
+
+function projectId(): string {
+  return typeof addressing === 'number' ? String(addressing) : projectSegment();
+}
+
+const PROJECT_PREFIX = '/projects/';
+
+function addressedByPath(path: string): boolean {
+  return addressing === 'path' && path.startsWith(`${PROJECT_PREFIX}${projectSegment()}`);
+}
+
+function readdressed(path: string, id: number): string {
+  return `${PROJECT_PREFIX}${id}${path.slice(PROJECT_PREFIX.length + projectSegment().length)}`;
+}
+
+/**
+ * A 404 that means "no such ROUTE", not "no such resource": GitLab answers an
+ * unmatched route with `{"error":"404 Not Found"}` and a routed-but-missing
+ * resource with `{"message":"404 ... Not Found"}`. Only the first is retried.
+ */
+function isRouteMissing(res: GitlabResult<unknown>): boolean {
+  return res.status === 404 && /"error"\s*:\s*"404 Not Found"/.test(res.error ?? '');
+}
+
+/**
+ * The numeric id for the configured path, found WITHOUT addressing by path: an
+ * EXACT `path_with_namespace` match among the projects this token can see.
+ * Never a near match — addressing the wrong project would claim its tickets.
+ */
+async function idForConfiguredPath(): Promise<number | null> {
+  const want = gitlabRepo().project;
+  const leaf = want.slice(want.lastIndexOf('/') + 1);
+  const res = await request<Array<{ id: number; path_with_namespace: string }>>(
+    'GET',
+    `/projects?search=${encodeURIComponent(leaf)}&simple=true&membership=true&per_page=100`,
+  );
+  if (!res.ok || !Array.isArray(res.data)) return null;
+  const exact = res.data.find((p) => p.path_with_namespace === want);
+  return exact ? exact.id : null;
+}
 
 /**
  * Classify a failure. 5xx counts as "network" for circuit-breaker purposes:
@@ -64,7 +119,7 @@ function classify(status: number): FailKind {
   return 'client';
 }
 
-async function call<T>(
+async function request<T>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
@@ -100,6 +155,44 @@ async function call<T>(
   } finally {
     clearTimeout(killer);
   }
+}
+
+/**
+ * One API call, re-addressed by id if and only if the path form is unroutable.
+ * At most one extra round trip per PROCESS: the first route-404 resolves the id
+ * and every later call is addressed by it. Retrying a POST is safe because an
+ * unmatched route created nothing.
+ */
+async function call<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  path: string,
+  body?: unknown,
+): Promise<GitlabResult<T>> {
+  const first = await request<T>(method, path, body);
+  if (!isRouteMissing(first) || !addressedByPath(path)) return first;
+
+  const id = await idForConfiguredPath();
+  if (id === null) {
+    if (!warnedUnresolvable) {
+      warnedUnresolvable = true;
+      log.warn(
+        `GitLab did not route /projects/${projectSegment()}, and no project this token can see `
+        + `has the exact path ${gitlabRepo().project}. Every project call will fail until either `
+        + 'the path form routes again or the token can see that project. Check GITLAB_REPO_URL '
+        + 'against the project, and the token\'s access to it.',
+      );
+    }
+    return first;
+  }
+
+  addressing = id;
+  numericId = id;
+  log.warn(
+    `GitLab did not route /projects/${projectSegment()} — this instance decodes the escaped `
+    + `slash, so the path matches no route. Addressing ${gitlabRepo().project} by its numeric `
+    + `id (${id}) for the rest of this process.`,
+  );
+  return request<T>(method, readdressed(path, id), body);
 }
 
 export interface Issue {
@@ -661,8 +754,6 @@ export function mergeRefusal(res: GitlabResult<unknown>): MergeRefusal {
   if (res.status === 405 || res.status === 406) return 'not-mergeable';
   return 'other';
 }
-
-let numericId: number | null = null;
 
 function remember(res: GitlabResult<{ id: number }>): void {
   if (res.ok && typeof res.data?.id === 'number') numericId = res.data.id;
