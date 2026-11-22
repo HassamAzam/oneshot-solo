@@ -49,13 +49,13 @@ test('describe says why nothing was dispatched', () => {
 });
 
 test('triage drops a ticket without the pickup label silently', () => {
-  const r = triage([issue(21), issue(22, { labels: ['Loop', 'Loop Solo'] })], 'me', 'Loop Solo');
+  const r = triage([issue(21), issue(22, { labels: ['Loop', 'Oneshot Solo'] })], 'me', 'Oneshot Solo');
   assert.deepEqual(r.candidates.map((c) => c.iid), [22]);
   assert.deepEqual(r.skipped, []);
 });
 
 test('triage with no pickup label takes every entry-labelled ticket as before', () => {
-  const r = triage([issue(23), issue(24, { labels: ['Loop', 'Loop Solo'] })], 'me', null);
+  const r = triage([issue(23), issue(24, { labels: ['Loop', 'Oneshot Solo'] })], 'me', null);
   assert.deepEqual(r.candidates.map((c) => c.iid), [23, 24]);
 });
 

@@ -147,15 +147,15 @@ test('pickupLabel is null when unset and the trimmed label when set', async () =
   const { pickupLabel } = await import('./config.js');
   process.env.ONESHOT_PICKUP_LABEL = '';
   assert.equal(pickupLabel(), null);
-  process.env.ONESHOT_PICKUP_LABEL = ' Loop Solo ';
-  assert.equal(pickupLabel(), 'Loop Solo');
+  process.env.ONESHOT_PICKUP_LABEL = ' Oneshot Solo ';
+  assert.equal(pickupLabel(), 'Oneshot Solo');
   delete process.env.ONESHOT_PICKUP_LABEL;
 });
 
 test('requiredLabels lists the pickup label when set', async () => {
   const { requiredLabels, projectConfig } = await import('./config.js');
-  process.env.ONESHOT_PICKUP_LABEL = 'Loop Solo';
+  process.env.ONESHOT_PICKUP_LABEL = 'Oneshot Solo';
   const names = requiredLabels(projectConfig()).map((l) => l.name);
-  assert.deepEqual(names, ['Loop', 'Merged', 'In Review', 'Needs Human', 'Loop Solo']);
+  assert.deepEqual(names, ['Loop', 'Merged', 'In Review', 'Needs Human', 'Oneshot Solo']);
   delete process.env.ONESHOT_PICKUP_LABEL;
 });

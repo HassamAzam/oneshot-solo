@@ -28,8 +28,8 @@ the units are only enabled), `--check`.
 
 ## Before you start: the label
 
-Solo works a ticket only when it carries `Loop` **and** `Loop Solo` (`ONESHOT_PICKUP_LABEL`);
-oneshot on the same host requires `Loop` and `Loop Server`. Create `Loop Solo` on the GitLab
+Solo works a ticket only when it carries `Loop` **and** `Oneshot Solo` (`ONESHOT_PICKUP_LABEL`);
+oneshot on the same host requires `Loop` and `Oneshot`. Create `Oneshot Solo` on the GitLab
 project once (Labels page, or `POST /projects/:id/labels` with the bot token); doctor fails
 by name until it exists. Never put both opt-in labels on one ticket — if it happens, the
 claim note is the backstop: each conductor posts `Oneshot claimed this ticket — run r-…` and
@@ -142,7 +142,7 @@ sudo systemctl start oneshot-solo-conductor
 
 Never drop `hrdb`, `hrdb_baseline` or any `oneshot_run_*`: those are oneshot's.
 
-**The first live run.** Pick a small ticket, add `Loop` and `Loop Solo`, open
+**The first live run.** Pick a small ticket, add `Loop` and `Oneshot Solo`, open
 `http://172.30.1.64:8788/run/<iid>` and read it against the checklist in
 [HANDOFF.md](../HANDOFF.md) §The first live run. On the ticket there must be exactly one
 `Oneshot claimed this ticket — run r-… (server-1-solo)` note (posted about
@@ -157,12 +157,12 @@ sudo systemctl disable --now oneshot-solo-conductor oneshot-solo-dashboard onesh
 
 That is the whole operational rollback: no oneshot unit, env file, database, worktree or
 port is referenced by anything Solo installed. A run in flight ends `aborted` (resumable);
-take `Loop Solo` off its ticket so nothing claims it.
+take `Oneshot Solo` off its ticket so nothing claims it.
 
 **Handing a Solo ticket to oneshot.** A Solo run that finished or blocked posted a note
 that ends its claim. An `aborted` run did not: its claim note stays live, and oneshot on
 this server (`ONESHOT_PICKUP_ANY_ASSIGNEE=1`) honours another conductor's claim however old
-until a note names the run as stopped. So before swapping `Loop Solo` for `Loop Server` on
+until a note names the run as stopped. So before swapping `Oneshot Solo` for `Oneshot` on
 a ticket Solo abandoned, either let Solo finish it (`npm start -- --ticket <iid>`) or post a
 comment on the ticket reading `Oneshot stopped: handed to oneshot — run \`r-<the run id>\``
 (the run id is on the claim note and in `npm run status`). Without that line oneshot skips
@@ -177,4 +177,4 @@ sudo rm -rf /srv/erp-solo-wt /srv/erp-solo /srv/oneshot-solo /etc/oneshot-solo /
 sudo systemctl daemon-reload
 ```
 
-Delete the `Loop Solo` label when nothing needs it. `/srv/superpowers` can stay.
+Delete the `Oneshot Solo` label when nothing needs it. `/srv/superpowers` can stay.
