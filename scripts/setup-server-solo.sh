@@ -227,7 +227,9 @@ esac
 # ------------------------------------------------------------------ dirs
 
 step "Directories"
-for d in "$WT_ROOT" "$WT_ROOT/logs" "$(dirname "$SEED")/logs" "$(dirname "$ENV_FILE")"; do
+# The seed is created empty and owned by the service user: its parent (/srv) is root's, and
+# provision-seed clones into an existing empty directory but cannot create one there.
+for d in "$SEED" "$WT_ROOT" "$WT_ROOT/logs" "$(dirname "$SEED")/logs" "$(dirname "$ENV_FILE")"; do
   if [ -d "$d" ]; then ok "$d"
   elif [ "$CHECK" = 1 ]; then due "$d missing"
   else install -d -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$d" && did "created $d"
