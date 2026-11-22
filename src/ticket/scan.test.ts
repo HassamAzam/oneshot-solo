@@ -78,3 +78,9 @@ test('triage with any-assignee pickup takes a ticket assigned to someone else, a
   const strict = triage([theirs], 'me', 'Oneshot Solo', false);
   assert.deepEqual(strict.candidates, []);
 });
+
+test('any-assignee pickup is waived only together with a pickup label: without one the assignee check stands', () => {
+  const theirs = issue(33, { labels: ['Loop'], assignees: [{ username: 'a.colleague' }] });
+  const r = triage([theirs], 'me', null, true);
+  assert.deepEqual(r.candidates, []);
+});

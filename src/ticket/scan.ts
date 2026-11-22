@@ -45,13 +45,16 @@ export async function scan(): Promise<WatchResult> {
  * reachable at boot (recheckIdentity). `required` is the pickup label: a ticket
  * without it is not this desk's board at all and is dropped silently, because
  * one line per other desk's ticket every tick would bury this desk's own.
- * `anyAssignee` (ONESHOT_PICKUP_ANY_ASSIGNEE) waives the assignee check: on a shared
- * server the opt-in label is the consent and the bot account is never the assignee.
+ * `anyAssignee` (ONESHOT_PICKUP_ANY_ASSIGNEE) waives the assignee check, and only
+ * together with a pickup label: on a shared server the opt-in label is the consent
+ * and the bot account is never the assignee. Without the label the waiver would
+ * take every entry-labelled ticket on the project, so it does not apply.
  */
 export function triage(issues: Issue[], me: string = gitlabUsername(), required: string | null = pickupLabel(), anyAssignee: boolean = pickupAnyAssignee()): WatchResult {
   const L = projectConfig().labels;
   const candidates: Issue[] = [];
   const skipped: Array<{ iid: number; why: string }> = [];
+  const waiveAssignee = anyAssignee && required !== null;
 
   for (const issue of issues) {
     if (required && !issue.labels.includes(required)) continue;
@@ -62,7 +65,7 @@ export function triage(issues: Issue[], me: string = gitlabUsername(), required:
       skipped.push({ iid: issue.iid, why: `carries ${stop}` });
       continue;
     }
-    if (issue.assignees.length > 0 && !anyAssignee) {
+    if (issue.assignees.length > 0 && !waiveAssignee) {
       // The account that claims the ticket is the account that will comment,
       // push and merge on it, so an assigned ticket must be assigned to it.
       if (!me) {
