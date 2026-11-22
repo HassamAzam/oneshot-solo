@@ -298,3 +298,12 @@ test('the gitlab shim runs the server from ONESHOT_ARTIFACTS, so upload_markdown
     rmSync(join(artifacts, '..'), { recursive: true, force: true });
   }
 });
+
+test('queryOptions names the Claude executable only when ONESHOT_CLAUDE_BIN is set', () => {
+  delete process.env.ONESHOT_CLAUDE_BIN;
+  const io = () => ({ env: {}, abortController: new AbortController(), stderr: () => {} });
+  assert.equal('pathToClaudeCodeExecutable' in (queryOptions(input, io()) as Record<string, unknown>), false);
+  process.env.ONESHOT_CLAUDE_BIN = '/usr/bin/claude';
+  assert.equal((queryOptions(input, io()) as Record<string, unknown>).pathToClaudeCodeExecutable, '/usr/bin/claude');
+  delete process.env.ONESHOT_CLAUDE_BIN;
+});

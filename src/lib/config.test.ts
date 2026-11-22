@@ -168,3 +168,12 @@ test('pickupAnyAssignee is on for 1/true/yes and off otherwise', async () => {
   }
   delete process.env.ONESHOT_PICKUP_ANY_ASSIGNEE;
 });
+
+test('claudeExecutable is null when unset and the trimmed path when set', async () => {
+  const { claudeExecutable } = await import('./config.js');
+  delete process.env.ONESHOT_CLAUDE_BIN;
+  assert.equal(claudeExecutable(), null);
+  process.env.ONESHOT_CLAUDE_BIN = ' /usr/bin/claude ';
+  assert.equal(claudeExecutable(), '/usr/bin/claude');
+  delete process.env.ONESHOT_CLAUDE_BIN;
+});

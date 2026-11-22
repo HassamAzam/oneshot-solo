@@ -255,6 +255,15 @@ export function sessionCaps(): { maxTurns: number; timeoutMin: number; idleMin: 
   return { maxTurns: n('ONESHOT_MAX_TURNS', 80), timeoutMin: n('ONESHOT_TIMEOUT_MIN', 240), idleMin: n('ONESHOT_IDLE_MIN', 15) };
 }
 
+/**
+ * ONESHOT_CLAUDE_BIN: a Claude Code executable for the SDK to spawn instead of the one it
+ * bundles. For a host whose CPU cannot run the bundled native binary (the UAT server's KVM
+ * CPU has no SSE4.2) and keeps an older, installable CLI instead. Null = the bundled one.
+ */
+export function claudeExecutable(): string | null {
+  return envOr('ONESHOT_CLAUDE_BIN').trim() || null;
+}
+
 /** The model Solo's own stage agents run on. */
 export function stageModel(): string { return envOr('ONESHOT_STAGE_MODEL', 'opus'); }
 

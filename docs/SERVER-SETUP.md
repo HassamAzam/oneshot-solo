@@ -102,6 +102,13 @@ Run the probe once by hand afterwards (it spends a few subscription turns):
 section must be all PASS; `orchestrator model claude-fable-5-1 not accepted` means this
 account cannot use Fable — stop and say so.
 
+## The Claude executable on this host
+
+The server's KVM CPU exposes only SSE2, so the Agent SDK's bundled native Claude Code binary
+spins forever there (the probe shows no frame at all). `ONESHOT_CLAUDE_BIN=/usr/bin/claude`
+in `solo.env` points the SDK at oneshot's pinned CLI 2.0.77 instead, which the SDK drives
+without complaint. Leave the key unset on a host whose CPU runs the bundled binary.
+
 ## Run window
 
 Same value as oneshot's, applied to Solo's own unit: `ONESHOT_WINDOW=01:10-00:50` in

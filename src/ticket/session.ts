@@ -28,8 +28,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   BASE_ENV, DRY_RUN, ROOT, artifactDir, artifactFiles, envOr, gitlabRepo, projectConfig, projectSessionEnv, repoIdentity,
-  sessionCaps, sessionModel,
-} from '../lib/config.js';
+  sessionCaps, sessionModel, claudeExecutable } from '../lib/config.js';
 import { phaseEnv } from '../lib/ids.js';
 import { transcriptPath } from '../lib/journal.js';
 import { looksLikeUsageLimit, parkForQuota } from '../lib/quota.js';
@@ -286,6 +285,7 @@ export function queryOptions(input: SessionInput, io: SessionIO): Options {
     abortController: io.abortController,
     stderr: io.stderr,
     ...(input.resume ? { resume: input.resume } : {}),
+    ...(claudeExecutable() ? { pathToClaudeCodeExecutable: claudeExecutable() as string } : {}),
   };
 }
 

@@ -191,6 +191,7 @@ may write, so nothing a session does can change the record of what it did.
 | `GITLAB_TOKEN` | scope `api`. `npm run token:set` keeps it in `~/.config/oneshot/gitlab-token` instead, outside the repo |
 | `WORK_REPO` | your clone, when not at the derived default |
 | `ONESHOT_MODEL` | the orchestrator's model, default `claude-fable-5-1` |
+| `ONESHOT_CLAUDE_BIN` | a Claude Code executable for the SDK to spawn instead of its bundled one (a host whose CPU cannot run the bundled binary keeps an older CLI). Unset = the bundled one |
 | `ONESHOT_STAGE_MODEL` | the model of Solo's own six agents, default `opus`. The project's agents keep the model in their own files |
 | `ONESHOT_MAX_TURNS` | the orchestrator's own turns, default 80; agents carry their own caps |
 | `ONESHOT_TIMEOUT_MIN` / `ONESHOT_IDLE_MIN` | 240 / 15 — wall clock, and the silent-stream watchdog (0 disables it) |
