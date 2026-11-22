@@ -20,7 +20,7 @@ import { artifactFiles, projectConfig, type AgentsConfig } from '../lib/config.j
 import { CLEAN_VERDICT, FINDING_LINE, readLedger, type LedgerEntry } from './handoffs.js';
 import { BLOCKED_WITHOUT_REASON, type OrchestratorResult, type TicketCase, type TicketResult } from './types.js';
 
-export interface ResultFile { mrIid?: number; mrUrl?: string; summary: string; assumptions: string[]; regressions: string[]; openFindings: string[] }
+export interface ResultFile { mrIid?: number; mrUrl?: string; summary: string; assumptions: string[]; regressions: string[]; openFindings: string[]; evalNotes: string[] }
 
 export const NO_RESULT_FILE = 'solo-mr wrote no result file — assumptions, regressions and open findings are unknown';
 
@@ -59,6 +59,7 @@ export function parseResultFile(raw: unknown): ResultFile | null {
     assumptions: strings(o.assumptions),
     regressions: strings(o.regressions),
     openFindings: strings(o.openFindings),
+    evalNotes: strings(o.evalNotes),
   };
 }
 
@@ -147,6 +148,25 @@ const covers = (a: { whole: string; key: string }, b: { whole: string; key: stri
   (a.key !== '' && b.whole.includes(a.key)) || (b.key !== '' && a.whole.includes(b.key));
 
 /**
+ * Every `[BLOCKER]` in each reviewer's last completed report that the result
+ * file's `openFindings` does not cover — the one ledger check a `solo-mr`
+ * repair can answer, so the MR stage's eval grades it on its own.
+ */
+export function blockersNotListed(entries: LedgerEntry[], openFindings: string[], agents: AgentsConfig): string[] {
+  const problems: string[] = [];
+  const open = openFindings.map(comparable);
+  for (const agent of [...new Set(agents.review.map((r) => r.agent))]) {
+    const mine = entries.filter((e) => e.agent === agent);
+    if (mine.length === 0) continue;
+    for (const line of trimmedLines(mine.findLast(completed)?.report ?? '').filter((l) => BLOCKER_LINE.test(unmarked(l)))) {
+      const finding = comparable(line);
+      if (!open.some((o) => covers(finding, o))) problems.push(`${agent}'s last review holds a [BLOCKER] the result file does not list as open: ${line}`);
+    }
+  }
+  return problems;
+}
+
+/**
  * What the ledger says a finished run still owes, against what the result
  * file lists as left open. Nothing here trusts the orchestrator's account of
  * the review: each check reads entries the conductor appended itself.
@@ -175,20 +195,15 @@ export function ledgerProblems(entries: LedgerEntry[], openFindings: string[], a
     if (!entries.some((e) => e.agent === agent && completed(e))) problems.push(`${agent} was named for review and never ran`);
   }
 
-  const open = openFindings.map(comparable);
   for (const agent of reviewers) {
-    const mine = entries.filter((e) => e.agent === agent);
-    const last = mine.at(-1);
+    const last = entries.filter((e) => e.agent === agent).at(-1);
     if (!last) continue;
     const reported = trimmedLines(last.report).map(unmarked).some((line) => FINDING_LINE.test(line) || CLEAN_VERDICT.test(line));
     if ((!completed(last) || !reported) && !openFindings.some((f) => f.toLowerCase().includes(agent.toLowerCase()))) {
       problems.push(`${agent}'s last review did not complete and the result file does not say so`);
     }
-    for (const line of trimmedLines(mine.findLast(completed)?.report ?? '').filter((l) => BLOCKER_LINE.test(unmarked(l)))) {
-      const finding = comparable(line);
-      if (!open.some((o) => covers(finding, o))) problems.push(`${agent}'s last review holds a [BLOCKER] the result file does not list as open: ${line}`);
-    }
   }
+  problems.push(...blockersNotListed(entries, openFindings, agents));
 
   if (lastCommitAt !== -1 && !entries.slice(lastCommitAt + 1).some((e) => e.agent === VERIFY_AGENT && completed(e))) {
     problems.push(`the last commit (${commitsOf(entries[lastCommitAt]!).at(-1)}) was not followed by a verify handoff`);

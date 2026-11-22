@@ -304,3 +304,10 @@ test('assembleResult holds a finished run to its ledger with the result file\'s 
   assert.deepEqual(skipped.problems, [NO_REVIEW_ON_RECORD, 'backend-reviewer-agent was named for review and never ran', 'spec-conformance-agent was named for review and never ran']);
   assert.equal(mergeGate(skipped.result, OPEN_MR, skipped.problems, 'auto').merge, false);
 });
+
+test('parseResultFile reads evalNotes as an optional string list and ignores a wrong-typed one', async () => {
+  const { parseResultFile } = await import('./result.js');
+  assert.deepEqual(parseResultFile({ summary: 's', evalNotes: ['verify: C3 has no note'] })!.evalNotes, ['verify: C3 has no note']);
+  assert.deepEqual(parseResultFile({ summary: 's', evalNotes: 'nope' })!.evalNotes, []);
+  assert.deepEqual(parseResultFile({ summary: 's' })!.evalNotes, []);
+});
