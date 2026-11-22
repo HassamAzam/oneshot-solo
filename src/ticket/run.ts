@@ -24,7 +24,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
+  PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, runDir, sessionModel,
 } from '../lib/config.js';
 import { addIssueNote, deleteIssueNote, getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
 import { claimNoteBody, foreignOwner, settleMs, type Claim } from '../lib/claims.js';
@@ -38,6 +38,7 @@ import { assertComposed, ensureClaudeDir } from '../lib/claudedir.js';
 import { startRunApp } from '../lib/appserver.js';
 import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
+import { appendRound, readEvals } from '../lib/evalsrecord.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
 import { readLedger, runDigest, type DigestSource, type EarlierRun } from './handoffs.js';
@@ -373,6 +374,18 @@ export function earlierRunOf(j: RunJournal): EarlierRun | undefined {
   return { how: j.earlier, entries: Number.isInteger(j.earlierEntries) ? j.earlierEntries! : 0 };
 }
 
+/** The earlier run's eval rounds join the new run's record, marked as the earlier run's. */
+function carryEvals(archived: string | null, iid: number): void {
+  if (!archived) return;
+  const rec = readEvals(archived);
+  if (!rec || rec === 'unreadable') return;
+  try {
+    for (const round of rec.rounds) appendRound(runDir(iid), iid, { ...round, earlier: true });
+  } catch (err) {
+    log.warn(`#${iid} could not carry the earlier run's eval rounds`, { error: oneLine(err) });
+  }
+}
+
 /**
  * Carry an earlier run's artifacts into the new run and put on record what was
  * carried: the run it continues, how that run ended, and how many ledger
@@ -385,6 +398,7 @@ export function recordComeback(existing: RunJournal, archived: string | null, ii
     return undefined;
   }
   const earlier: EarlierRun = { how: earlierOf(existing), entries: readLedger(artifactFiles(artifactDir(iid), iid).ledger).length };
+  carryEvals(archived, iid);
   updateJournal(iid, { continues: existing.runId, earlier: earlier.how, earlierEntries: earlier.entries });
   log.info(`#${iid} carries on from run ${existing.runId} (${earlier.how.replace(/\s+/g, ' ').slice(0, 120)}), ${earlier.entries} handoff(s) on its ledger`);
   return earlier;

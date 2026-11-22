@@ -336,3 +336,33 @@ test('how the earlier run ended is put on one line of the digest', () => {
   const d = digestOf([e1], { artifacts: [], commits: [] }, { how: 'worktree: fatal: not a git repository\n  (or any of the parent directories)\n', entries: 1 });
   assert.ok(d.split('\n').includes('— the earlier run ended here: worktree: fatal: not a git repository (or any of the parent directories) —'));
 });
+
+test('a grade\'s lines ride the facts: after the git lines, in the entry and in what the orchestrator reads', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const graded: LedgerEntry[] = [];
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath, tee: () => {},
+    git: fakeGit({ commitsSince: ['b2c3d4e step 1: add field'], filesChangedSince: 1, changedAgainstBase: ['apps/x/models.py'] }),
+    grade: (entry) => { graded.push(entry); return ['eval: failed — implement: no lint: line', 'eval: failed — implement: no tests: line']; } });
+  h.onDispatch('tu1', { subagent_type: 'backend-agent', description: 'plan step 1', prompt: 'Do: plan step 1' });
+  const facts = h.onReport('tu1', { status: 'completed', content: [{ type: 'text', text: 'commit: b2c3d4e step 1: add field' }] });
+  assert.equal(facts, 'git: b2c3d4e step 1: add field\ngit: 1 files changed\nreviewers: backend-reviewer-agent, spec-conformance-agent\neval: failed — implement: no lint: line\neval: failed — implement: no tests: line');
+  const [entry] = parseLedger(readFileSync(ledgerPath, 'utf8'));
+  assert.equal(entry!.facts, facts);
+  assert.equal(graded.length, 1);
+  assert.equal(graded[0]!.n, 1, 'the grader sees the entry with its number assigned');
+  assert.equal(graded[0]!.facts, 'git: b2c3d4e step 1: add field\ngit: 1 files changed\nreviewers: backend-reviewer-agent, spec-conformance-agent', 'and with the git facts, without eval lines');
+});
+
+test('a grader that throws leaves the facts as they were and the entry written', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath, tee: () => {}, git: fakeGit({ changedAgainstBase: ['apps/x/models.py'] }),
+    grade: () => { throw new Error('grader exploded'); } });
+  h.onDispatch('tu1', { subagent_type: 'solo-design', description: 'd', prompt: 'p' });
+  assert.equal(h.onReport('tu1', 'wrote: design'), 'reviewers: backend-reviewer-agent, spec-conformance-agent');
+  assert.equal(parseLedger(readFileSync(ledgerPath, 'utf8')).length, 1);
+});
+
+test('the digest keeps an eval fact line', () => {
+  const graded: LedgerEntry = { ...e2, facts: `${e2.facts}\neval: failed — implement: no lint: line` };
+  assert.match(digestOf([graded], { artifacts: [], commits: [] }), /eval: failed — implement: no lint: line/);
+});

@@ -12,6 +12,7 @@
  * is graded but never repaired; a step dispatch with no commit is the existing
  * failed handoff.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { artifactFiles, type AgentsConfig } from '../lib/config.js';
@@ -40,6 +41,21 @@ export interface GradeContext {
   /** The ledger so far, for the MR grader; empty when unknown. */
   ledger: () => LedgerEntry[];
   now?: () => number;
+}
+
+/** The git the graders read, by running git in the worktree; a failed call answers empty. */
+export function gradeGit(worktree: string, base: string): GradeGit {
+  const run = (...args: string[]): string[] => {
+    try {
+      return execFileSync('git', ['-C', worktree, ...args], { stdio: 'pipe' }).toString().split('\n').map((l) => l.trim()).filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  return {
+    filesIn: (sha) => run('show', '--name-only', '--format=', sha),
+    diffNames: () => run('diff', '--name-only', `origin/${base}...HEAD`),
+  };
 }
 
 const MAX_EVAL_LINES = 5;

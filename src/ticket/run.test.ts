@@ -11,7 +11,7 @@ import {
   type AttemptPrep, type LeaseDeps,
 } from './run.js';
 import { renderEntry } from './handoffs.js';
-import { artifactDir, artifactFiles } from '../lib/config.js';
+import { artifactDir, artifactFiles, runDir } from '../lib/config.js';
 import { readJournal, ensureRunDirs, writeJournal, type RunJournal } from '../lib/journal.js';
 import { foldFrame, newFrameFold } from './session.js';
 
@@ -461,4 +461,19 @@ test('the settle re-read is made with the new run id as mine, so its own fresh n
   });
   assert.equal('refused' in r, false, 'expected a claim'); if ('refused' in r) throw new Error('unreachable');
   assert.deepEqual(mines, [null, r.runId]);
+});
+
+test('a comeback carries the earlier run\'s eval rounds, marked earlier', async () => {
+  const { appendRound, readEvals } = await import('../lib/evalsrecord.js');
+  const archived = mkdtempSync(join(tmpdir(), 'solo-archived-'));
+  mkdirSync(join(archived, 'artifacts'), { recursive: true });
+  writeFileSync(join(archived, 'artifacts', '137-design.md'), 'd');
+  appendRound(archived, 137, { n: 1, agent: 'solo-design', stage: 'design', attempt: 0, at: 't', pass: true, issues: [], repaired: false, unresolved: false });
+  ensureRunDirs(137);
+  writeJournal({ runId: 'r-137-new', iid: 137, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'claimed', pid: process.pid, phases: [] });
+  const existing = { runId: 'r-137-old', iid: 137, status: 'blocked', blockedWhy: 'x', phases: [] } as never as RunJournal;
+  recordComeback(existing, archived, 137);
+  const rec = readEvals(runDir(137));
+  assert.ok(rec && rec !== 'unreadable');
+  assert.deepEqual(rec.rounds.map((r) => [r.n, r.earlier]), [[1, true]]);
 });

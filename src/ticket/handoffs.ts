@@ -259,6 +259,13 @@ export interface HandoffDeps {
   ledgerPath: string;
   tee: (frame: Record<string, unknown>) => void;
   now?: () => number;
+  /**
+   * The stage eval (src/ticket/evals.ts): given the entry as it will be
+   * written — numbered, with its git facts — answers the `eval:` lines to append
+   * to the facts, recording the round as its side effect. Optional: with none,
+   * nothing is graded.
+   */
+  grade?: (entry: LedgerEntry) => string[];
 }
 
 export interface HandoffHooks {
@@ -335,10 +342,13 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
   };
   /** Appends the handoff to the ledger and answers with its facts, whether or not the append worked. */
   const record = (sent: Dispatched, status: string, report: string): string => {
-    const facts = factsAfter(sent);
+    const entry: LedgerEntry = { n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
+      startedAt: sent.startedAt, endedAt: now(), brief: sent.brief, report, facts: factsAfter(sent) };
+    let graded: string[] = [];
+    try { graded = deps.grade?.(entry) ?? []; } catch (err) { log.warn('could not grade a handoff', { agent: sent.agent, error: String(err) }); }
+    const facts = [entry.facts, ...graded].filter(Boolean).join('\n');
     try {
-      appendFileSync(deps.ledgerPath, renderEntry({ n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
-        startedAt: sent.startedAt, endedAt: now(), brief: sent.brief, report, facts }));
+      appendFileSync(deps.ledgerPath, renderEntry({ ...entry, facts }));
     } catch (err) {
       log.warn('could not record a handoff', { agent: sent.agent, error: String(err) });
     }

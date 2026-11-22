@@ -28,7 +28,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   BASE_ENV, DRY_RUN, ROOT, artifactDir, artifactFiles, envOr, gitlabRepo, projectConfig, projectSessionEnv, repoIdentity,
-  sessionCaps, sessionModel, claudeExecutable } from '../lib/config.js';
+  runDir, sessionCaps, sessionModel, claudeExecutable } from '../lib/config.js';
 import { phaseEnv } from '../lib/ids.js';
 import { transcriptPath } from '../lib/journal.js';
 import { looksLikeUsageLimit, parkForQuota } from '../lib/quota.js';
@@ -41,7 +41,9 @@ import {
   type OrchestratorResult, type TicketResult,
 } from './types.js';
 import { hooksFor } from './hooks.js';
-import { gitFacts, handoffHooks, runDigest, type EarlierRun, type HandoffHooks } from './handoffs.js';
+import { gitFacts, handoffHooks, readLedger, runDigest, type EarlierRun, type HandoffHooks } from './handoffs.js';
+import { evalLines, gradeGit, gradeHandoff } from './evals.js';
+import { appendRound } from '../lib/evalsrecord.js';
 import { agentFacts, firstMessage, orchestratorPrompt, stageAgents, type PromptContext } from './prompt.js';
 import { assembleResult } from './result.js';
 import { ORCHESTRATOR, orchestratorTools, roster } from './roster.js';
@@ -484,6 +486,17 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
     git: gitFacts(input.worktree, projectConfig().branches.base),
     ledgerPath,
     tee,
+    // The stage eval: graded here, recorded beside run.json, answered as `eval:` lines.
+    grade: (entry) => {
+      const base = projectConfig().branches.base;
+      const round = gradeHandoff(entry, {
+        iid, artifactsDir: artifactDir(iid), worktree: input.worktree, base, cfg: projectConfig().agents,
+        git: gradeGit(input.worktree, base), ledger: () => readLedger(ledgerPath),
+      });
+      if (!round) return [];
+      appendRound(runDir(iid), iid, round);
+      return evalLines(round);
+    },
   });
 
   // Two ways a session ends early, and they are not the same failure: the
