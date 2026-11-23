@@ -487,11 +487,11 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
     ledgerPath,
     tee,
     // The stage eval: graded here, recorded beside run.json, answered as `eval:` lines.
-    grade: (entry) => {
+    grade: (entry, toolUseId) => {
       const base = projectConfig().branches.base;
       const round = gradeHandoff(entry, {
         iid, artifactsDir: artifactDir(iid), worktree: input.worktree, base, cfg: projectConfig().agents,
-        git: gradeGit(input.worktree, base), ledger: () => readLedger(ledgerPath),
+        git: gradeGit(input.worktree, base), ledger: () => readLedger(ledgerPath), toolUseId,
       });
       if (!round) return [];
       appendRound(runDir(iid), iid, round);

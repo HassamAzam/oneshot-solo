@@ -366,3 +366,12 @@ test('the digest keeps an eval fact line', () => {
   const graded: LedgerEntry = { ...e2, facts: `${e2.facts}\neval: failed — implement: no lint: line` };
   assert.match(digestOf([graded], { artifacts: [], commits: [] }), /eval: failed — implement: no lint: line/);
 });
+
+test('the grader is handed the dispatch\'s tool use id with the entry', () => {
+  const ledgerPath = join(mkdtempSync(join(tmpdir(), 'solo-ledger-')), 'l.md');
+  const seen: string[] = [];
+  const h = handoffHooks({ facts: () => '', digest: () => '', cfg, ledgerPath, tee: () => {}, git: fakeGit(), grade: (_entry, toolUseId) => { seen.push(toolUseId); return []; } });
+  h.onDispatch('tu77', { subagent_type: 'solo-design', description: 'd', prompt: 'p' });
+  h.onReport('tu77', 'wrote: design');
+  assert.deepEqual(seen, ['tu77']);
+});

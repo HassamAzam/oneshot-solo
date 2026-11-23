@@ -14,7 +14,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { artifactFiles, type AgentsConfig } from '../lib/config.js';
 import type { EvalIssue, EvalRound, EvalStage } from '../lib/evalsrecord.js';
 import { CLEAN_VERDICT, FINDING_LINE, type LedgerEntry } from './handoffs.js';
@@ -22,7 +22,7 @@ import {
   CRITERION_RE, DESIGN_HEADINGS, EVAL_FAILED_PREFIX, NO_CRITERIA, STEP_HEADING_RE, TESTS_LINE_RE,
 } from './prompt.js';
 import { blockersNotListed, parseResultFile, readCaseFile } from './result.js';
-import { isImplementAgent, matchesPattern } from './roster.js';
+import { isImplementAgent, layerOf, matchesPattern } from './roster.js';
 
 export interface GradeGit {
   /** The paths one commit touched. */
@@ -40,6 +40,8 @@ export interface GradeContext {
   git: GradeGit;
   /** The ledger so far, for the MR grader; empty when unknown. */
   ledger: () => LedgerEntry[];
+  /** The dispatch's tool_use id, the key the dashboard joins rounds to rows on. */
+  toolUseId?: string;
   now?: () => number;
 }
 
@@ -63,7 +65,8 @@ const STAGE_BY_AGENT: Record<string, EvalStage> = {
   'solo-reproduce': 'reproduce', 'solo-design': 'design', 'solo-plan': 'plan', 'solo-cases': 'cases', 'solo-verify': 'verify', 'solo-mr': 'mr',
 };
 const STEP_BRIEF = /plan step (\d+)/i;
-const EVAL_LINE = /^eval: failed — /m;
+const EVAL_LINE = (stage: string): RegExp => new RegExp(`^eval: failed — ${stage}:`, 'm');
+const UNGRADED_STATUSES = new Set(['failed', 'interrupted']);
 const VERDICT_LINE = /^verdict:\s*(reproduced|not-reproduced|inconclusive|not-applicable)\b/im;
 const EVIDENCE_LINE = /^evidence:\s*(.+)$/im;
 const STEP_REPORT = /^step (\d+) \| ([^|]+) \| (.+)$/;
@@ -95,8 +98,29 @@ export function isStepDispatch(brief: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-export function isRepair(brief: string): boolean {
-  return EVAL_LINE.test(brief);
+/** A repair is a dispatch whose brief carries an eval line about THIS stage; one about another stage is pasted context. */
+export function isRepair(brief: string, stage: EvalStage): boolean {
+  return EVAL_LINE(stage).test(brief);
+}
+
+/** A file an agent named, resolved against the artifacts dir; null when it points outside it. */
+function artifactPath(artifactsDir: string, file: string): string | null {
+  const full = isAbsolute(file) ? file : join(artifactsDir, file);
+  const rel = relative(resolve(artifactsDir), resolve(full));
+  return rel === '' || rel.startsWith('..') || isAbsolute(rel) ? null : full;
+}
+
+/** The lines of a markdown section, from its heading to the next heading. */
+function sectionLines(all: string[], heading: string): { start: number; lines: Array<{ text: string; line: number }> } | null {
+  const start = all.findIndex((l) => new RegExp(`^(?:#{1,6}\\s*${heading}\\s*$|\\*\\*${heading}\\*\\*)`).test(l.trim()));
+  if (start === -1) return null;
+  const lines: Array<{ text: string; line: number }> = [];
+  for (let i = start + 1; i < all.length; i += 1) {
+    const l = all[i]!;
+    if (/^#{1,6}\s/.test(l) || /^\*\*[^*]+\*\*\s*$/.test(l.trim())) break;
+    lines.push({ text: l, line: i + 1 });
+  }
+  return { start, lines };
 }
 
 /**
@@ -107,14 +131,9 @@ export function isRepair(brief: string): boolean {
 export function readCriteria(designFile: string): { ids: string[] } | 'none' | 'unreadable' | 'missing' {
   const text = read(designFile);
   if (text === null) return 'missing';
-  const all = text.split('\n');
-  const start = all.findIndex((l) => /^(?:#{1,6}\s*Acceptance criteria\s*$|\*\*Acceptance criteria\*\*)/.test(l.trim()));
-  if (start === -1) return 'missing';
-  const items: string[] = [];
-  for (const l of all.slice(start + 1)) {
-    if (/^#{1,6}\s/.test(l) || /^\*\*[^*]+\*\*\s*$/.test(l.trim())) break;
-    if (/^\s*(?:[-*]|\d+\.)\s+\S/.test(l)) items.push(l);
-  }
+  const section = sectionLines(text.split('\n'), 'Acceptance criteria');
+  if (!section) return 'missing';
+  const items = section.lines.map((l) => l.text).filter((l) => /^(?:[-*]|\d+\.)\s+\S/.test(l));
   if (items.length === 0) return 'missing';
   const ids = items.map((l) => CRITERION_RE.exec(l)?.[1] ?? null);
   if (ids.some((id) => id === null)) return 'unreadable';
@@ -131,8 +150,9 @@ const gradeReproduce: Grader = (entry, ctx) => {
   const repro = read(f.repro);
   if (repro === null || repro.trim() === '') issues.push({ kind: 'repro-file-missing', detail: `${basename(f.repro)} absent or empty` });
   const evidence = EVIDENCE_LINE.exec(entry.report)?.[1] ?? '';
-  for (const file of evidence.split(',').map((s) => s.trim().replace(/^`|`$/g, '')).filter(Boolean)) {
-    if (!existsSync(join(ctx.artifactsDir, file))) issues.push({ kind: 'evidence-missing', detail: `${file} is not under the artifacts dir` });
+  for (const file of evidence.split(/[,\s]+/).map((s) => s.replace(/^`|`$/g, '')).filter((s) => s && s !== 'and')) {
+    const path = artifactPath(ctx.artifactsDir, file);
+    if (!path || !existsSync(path)) issues.push({ kind: 'evidence-missing', detail: `${file} is not under the artifacts dir` });
   }
   return issues;
 };
@@ -143,10 +163,11 @@ const gradeDesign: Grader = (_entry, ctx) => {
   if (text === null || text.trim() === '') return [{ kind: 'design-file-missing', detail: `${basename(f.design)} absent or empty` }];
   const issues: EvalIssue[] = DESIGN_HEADINGS.filter((h) => !headingPresent(text, h)).map((h) => ({ kind: 'heading-missing', detail: h }));
   const criteria = readCriteria(f.design);
-  if (criteria === 'missing') issues.push({ kind: 'criteria-missing', detail: 'no list under Acceptance criteria' });
+  if (criteria === 'missing' && headingPresent(text, 'Acceptance criteria')) issues.push({ kind: 'criteria-missing', detail: 'no list under Acceptance criteria' });
   if (criteria === 'unreadable') {
-    const bad = text.split('\n').map((l, i) => ({ l, i })).filter(({ l }) => /^\s*(?:[-*]|\d+\.)\s+\S/.test(l) && !CRITERION_RE.test(l));
-    issues.push({ kind: 'criteria-unnumbered', detail: `items without an AC-<n> id at line ${bad.map(({ i }) => i + 1).join(', ')}` });
+    const section = sectionLines(text.split('\n'), 'Acceptance criteria');
+    const bad = (section?.lines ?? []).filter(({ text: l }) => /^(?:[-*]|\d+\.)\s+\S/.test(l) && !CRITERION_RE.test(l));
+    issues.push({ kind: 'criteria-unnumbered', detail: `items without an AC-<n> id at line ${bad.map(({ line }) => line).join(', ')}` });
   }
   return issues;
 };
@@ -160,7 +181,8 @@ function readPlanSteps(text: string): PlanStep[] {
     const m = STEP_HEADING_RE.exec(l);
     if (!m) return;
     const step: PlanStep = { n: Number(m[1]), title: m[2]!.trim(), layer: '', files: [], covers: [] };
-    for (const next of all.slice(i + 1, i + 6)) {
+    for (const next of all.slice(i + 1)) {
+      if (/^#{1,6}\s/.test(next)) break;
       const kv = /^(layer|files|covers):\s*(.*)$/.exec(next.trim());
       if (!kv) continue;
       const list = kv[2]!.split(',').map((s) => s.trim().replace(/^`|`$/g, '')).filter((s) => s && s !== 'none');
@@ -210,7 +232,7 @@ const gradeImplement: Grader = (entry, ctx) => {
   const issues: EvalIssue[] = [];
   const step = isStepDispatch(entry.brief);
   const commits = lines(entry.facts).map((l) => GIT_COMMIT.exec(l)).filter((m): m is RegExpExecArray => m !== null);
-  if (step !== null && (commits.length === 0 || lines(entry.facts).includes(NO_NEW_COMMIT))) {
+  if (step !== null && !isRepair(entry.brief, 'implement') && (commits.length === 0 || lines(entry.facts).includes(NO_NEW_COMMIT))) {
     issues.push({ kind: 'no-commit', detail: `plan step ${step} produced no commit` });
   }
   const layer = step !== null ? planLayerOf(ctx, step) : null;
@@ -219,7 +241,7 @@ const gradeImplement: Grader = (entry, ctx) => {
     const expected = step !== null ? /^step \d+:/ : /^fix:/;
     if (!expected.test(subject!)) issues.push({ kind: 'subject-mismatch', detail: `${sha} "${subject}" is not ${step !== null ? '`step <n>: …`' : '`fix: …`'}` });
     if (layer && ctx.cfg.layers[layer]) {
-      const outside = ctx.git.filesIn(sha!).filter((p) => !ctx.cfg.layers[layer]!.some((pat) => matchesPattern(p, pat)) && !/(^|\/)tests?\//.test(p));
+      const outside = ctx.git.filesIn(sha!).filter((p) => layerOf(p, ctx.cfg) !== layer && !/(^|\/)(tests?|__tests__)\//.test(p));
       if (outside.length) issues.push({ kind: 'commit-outside-layer', detail: `${sha} touches ${outside.join(', ')} outside the ${layer} layer` });
     }
   }
@@ -259,13 +281,13 @@ const gradeCases: Grader = (entry, ctx, skipped) => {
 };
 
 const gradeReview: Grader = (entry, ctx) => {
-  const report = lines(entry.report);
+  const report = lines(entry.report).map((l) => l.replace(/^(?:[\s>*_#-]|\d+[.)])+/, ''));
   const findings = report.filter((l) => FINDING_LINE.test(l));
   if (findings.length === 0 && !report.some((l) => CLEAN_VERDICT.test(l))) return [{ kind: 'report-unparsable', detail: 'neither findings lines nor the clean verdict' }];
   const changed = new Set(ctx.git.diffNames());
   const issues: EvalIssue[] = [];
   for (const l of findings) {
-    const path = /^\[[A-Z]+\]\s+([^\s:—-]+(?:\.[a-z0-9]+))(?::\d+)?/i.exec(l)?.[1];
+    const path = /^\[[A-Z]+\]\s+[`*]*((?:[\w.-]+\/)*[\w.-]+\.[a-z0-9]+)(?::\d+)?/i.exec(l)?.[1];
     if (path && !changed.has(path)) issues.push({ kind: 'finding-path-unknown', detail: `${path} is not in the branch's diff` });
   }
   return issues;
@@ -274,6 +296,10 @@ const gradeReview: Grader = (entry, ctx) => {
 const gradeVerify: Grader = (entry, ctx) => {
   const f = artifactFiles(ctx.artifactsDir, ctx.iid);
   const issues: EvalIssue[] = [];
+  let rawParsed: unknown;
+  try { rawParsed = JSON.parse(read(f.cases) ?? '[]'); } catch { rawParsed = undefined; }
+  if (!Array.isArray(rawParsed)) return [{ kind: 'cases-file-invalid', detail: 'cases.json is missing, not JSON, or not a list' }];
+  const raw = rawParsed.filter((c): c is Record<string, unknown> => !!c && typeof c === 'object');
   const { cases, problems } = readCaseFile(f.cases);
   for (const p of problems) if (/verdict/.test(p)) issues.push({ kind: 'verdict-unknown', detail: p });
   const known = new Set(cases.map((c) => c.id));
@@ -281,13 +307,13 @@ const gradeVerify: Grader = (entry, ctx) => {
     const id = m[1]!.trim();
     if (!known.has(id)) issues.push({ kind: 'orphan-id', detail: `${id} is reported but is not in cases.json` });
   }
-  const raw = JSON.parse(read(f.cases) ?? '[]') as Array<Record<string, unknown>>;
   const silent = raw.filter((c) => c.verdict !== undefined && VERDICTS.has(String(c.verdict).toLowerCase()) && !(typeof c.note === 'string' && c.note.trim())).map((c) => String(c.id));
   if (silent.length) issues.push({ kind: 'note-missing', detail: `${silent.join(', ')} have a verdict and no note` });
   const notes = `${read(f.verify) ?? ''}\n${raw.map((c) => String(c.note ?? '')).join('\n')}`;
   for (const m of notes.matchAll(IMAGE_REF)) {
     const file = m[1]!;
-    if (!existsSync(join(ctx.artifactsDir, file))) issues.push({ kind: 'screenshot-missing', detail: `${file} is named in the notes and not on disk` });
+    const path = artifactPath(ctx.artifactsDir, file);
+    if (!path || !existsSync(path)) issues.push({ kind: 'screenshot-missing', detail: `${file} is named in the notes and not on disk` });
   }
   const counts = COUNTS_LINE.exec(entry.report);
   const tally = (v: string): number => raw.filter((c) => String(c.verdict ?? '').toLowerCase() === v).length;
@@ -319,14 +345,15 @@ const GRADERS: Record<EvalStage, Grader> = {
 /** The round for one handoff, or null for an agent no stage owns. */
 export function gradeHandoff(entry: LedgerEntry, ctx: GradeContext): EvalRound | null {
   const stage = stageOf(entry.agent, entry.brief, ctx.cfg);
-  if (!stage) return null;
+  if (!stage || UNGRADED_STATUSES.has(entry.status)) return null;
   const skipped: string[] = [];
   const issues = GRADERS[stage](entry, ctx, skipped);
-  const attempt: 0 | 1 = isRepair(entry.brief) ? 1 : 0;
+  const attempt: 0 | 1 = isRepair(entry.brief, stage) ? 1 : 0;
   const pass = issues.length === 0;
   return {
     n: entry.n, agent: entry.agent, stage, attempt, at: new Date((ctx.now ?? Date.now)()).toISOString(),
     pass, issues, repaired: attempt === 1 && pass, unresolved: attempt === 1 && !pass,
+    ...(ctx.toolUseId ? { toolUseId: ctx.toolUseId } : {}),
     ...(skipped.length ? { skipped } : {}),
   };
 }

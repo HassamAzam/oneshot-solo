@@ -21,13 +21,13 @@ export interface PromptContext { iid: number; branch: string; worktree: string; 
  */
 export const DESIGN_HEADINGS = ['Acceptance criteria', 'Code path', 'UI path', 'Blast radius', 'Unknowns'] as const;
 /** One item of the design's Acceptance criteria list: a numbered or bulleted item that begins with its id. */
-export const CRITERION_RE = /^\s*(?:[-*]|\d+\.)\s*(AC-\d+)\b/;
+export const CRITERION_RE = /^\s*(?:[-*]|\d+\.)\s*(?:\*\*|`)?(AC-\d+)\b/;
 export const NO_CRITERIA = 'AC-0 — none stated';
 /** A plan step's heading; the three index lines that follow it are STEP_INDEX_LINES. */
-export const STEP_HEADING_RE = /^## Step (\d+) — (.+)$/;
+export const STEP_HEADING_RE = /^## Step (\d+)\s*[—–:-]\s*(.+)$/;
 export const STEP_INDEX_LINES = ['layer', 'files', 'covers'] as const;
 /** An implement report's tests line: its first word is the verdict. */
-export const TESTS_LINE_RE = /^tests:\s*(passed|failed|pre-existing)\b/i;
+export const TESTS_LINE_RE = /^tests:\s*(?:\d+\s+)?(passed|failed|pre-existing)\b/i;
 export const EVAL_FAILED_PREFIX = 'eval: failed — ';
 export const EVAL_NOTES_HEADING = 'Eval notes';
 
@@ -833,7 +833,7 @@ For any other agent in rules 1–3, 5, 7 and 8, a report with a \`could not:\` l
 
 **A report that lacks the lines a rule reads** — a plan report with no \`step\` line, a verify report with no counts — is a failed handoff: dispatch it once more, naming the missing lines; a second one → finish \`blocked\`, naming them. A fix handoff and a review keep their own rules above.
 
-**A report followed by one or more \`${EVAL_FAILED_PREFIX}…\` lines** is a stage that did not meet its contract. Dispatch the same agent once more, with those lines added to its brief. If the second report also carries \`eval: failed\` lines, carry on as if it had passed; the lines go to \`solo-mr\` for the merge request's **${EVAL_NOTES_HEADING}** heading, which is not **Left open**. Where an \`eval: failed\` line and one of the rules above describe the same report, the rule above decides. A dispatch is retried at most once for any reason: the budgets do not stack.
+**A report followed by one or more \`${EVAL_FAILED_PREFIX}…\` lines** is a stage that did not meet its contract. Dispatch the same agent once more, with those lines added to its brief. If the second report also carries \`eval: failed\` lines, carry on as if it had passed; the lines go to \`solo-mr\` for the merge request's **${EVAL_NOTES_HEADING}** heading, which is not **Left open**. Where an \`eval: failed\` line and one of the rules above describe the same report, the rule above decides, with two exceptions: an \`eval:\` line on a fix handoff is recorded only and the fix is never re-dispatched for it; and a repair of an implement step whose commit is already on the branch owes no commit — its \`git: no new commit\` is not a failed handoff, the repair is judged by whether its own \`eval:\` lines are gone. A dispatch is retried at most once for any reason: the budgets do not stack.
 
 **A ticket that comes back** starts from a digest of its earlier run, given in your first message, instead of from rule 1. The digest lists every handoff so far and marks where the earlier run ended with a line that begins \`— the earlier run\`. With no handoff after the mark, the ticket has only just come back: the last handoff in the digest is dispatched again unless its report — or, for an implement step, its \`git:\` lines — shows it finished, then the rules carry on from there; when the earlier run stopped on a handoff's own line — a \`verdict: not-reproduced\`, a \`could not:\` — that handoff is dispatched again first, because the person who sent the ticket back has answered it; when the earlier run had finished, the run starts again at rule 6. With handoffs after the mark, this run is already under way: carry on from the last of them, dispatching it again unless it finished. A digest with no mark is an earlier attempt of this same run: carry on from its last handoff the same way. Fix rounds are counted afresh.
 
@@ -984,7 +984,8 @@ ${VERIFY_ENVIRONMENT(c)}
 ## When you are done
 
 Once every case you were asked to run has a verdict in \`${f.cases}\` and \`${f.verify}\` is
-written, stop and report: the counts, one \`fail:\` line per failing case and one
+written, stop and report: the counts — tallied over every case in \`${f.cases}\`, not only the
+ones you were asked to run this time — one \`fail:\` line per failing case and one
 \`pre-existing:\` line per pre-existing failure. Leave the app running.`;
 };
 

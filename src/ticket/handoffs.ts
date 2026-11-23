@@ -265,7 +265,7 @@ export interface HandoffDeps {
    * to the facts, recording the round as its side effect. Optional: with none,
    * nothing is graded.
    */
-  grade?: (entry: LedgerEntry) => string[];
+  grade?: (entry: LedgerEntry, toolUseId: string) => string[];
 }
 
 export interface HandoffHooks {
@@ -341,11 +341,11 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
     }
   };
   /** Appends the handoff to the ledger and answers with its facts, whether or not the append worked. */
-  const record = (sent: Dispatched, status: string, report: string): string => {
+  const record = (sent: Dispatched, status: string, report: string, toolUseId = ''): string => {
     const entry: LedgerEntry = { n: nextNumber(deps.ledgerPath), agent: sent.agent, description: sent.description, status,
       startedAt: sent.startedAt, endedAt: now(), brief: sent.brief, report, facts: factsAfter(sent) };
     let graded: string[] = [];
-    try { graded = deps.grade?.(entry) ?? []; } catch (err) { log.warn('could not grade a handoff', { agent: sent.agent, error: String(err) }); }
+    try { graded = deps.grade?.(entry, toolUseId) ?? []; } catch (err) { log.warn('could not grade a handoff', { agent: sent.agent, error: String(err) }); }
     const facts = [entry.facts, ...graded].filter(Boolean).join('\n');
     try {
       appendFileSync(deps.ledgerPath, renderEntry({ ...entry, facts }));
@@ -373,13 +373,13 @@ export function handoffHooks(deps: HandoffDeps): HandoffHooks {
       dispatched.delete(toolUseId);
       let back = { report: '', status: 'unknown' };
       try { back = reportOf(response); } catch (err) { log.warn('could not read a handoff\'s report', { toolUseId, error: String(err) }); }
-      return record(sent, back.status, back.report);
+      return record(sent, back.status, back.report, toolUseId);
     },
     onFailure(toolUseId, error) {
       const sent = dispatched.get(toolUseId);
       if (!sent) return '';
       dispatched.delete(toolUseId);
-      return record(sent, STATUS_FAILED, text(error).trimEnd());
+      return record(sent, STATUS_FAILED, text(error).trimEnd(), toolUseId);
     },
     flush() {
       const open = [...dispatched.values()];

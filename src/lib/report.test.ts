@@ -281,3 +281,21 @@ test('a malformed evals.json reads as unreadable and the page still builds; no f
   assert.equal(buildReportModel(evalsRun('903', null))!.sessions.evals, null);
   assert.deepEqual(buildReportModel(evalsRun('903', null))!.phases[0]!.sessions.filter((r) => r.kind === 'handoff').map((r) => r.eval), [null, null]);
 });
+
+test('eval rounds join Sessions rows by tool use id, so a second attempt and out-of-order reviewers land on the right row', () => {
+  const dir = join(RUNS, '904'); mkdirSync(join(dir, 'transcripts'), { recursive: true });
+  const h = (n: number, agent: string, tu: string) => ({ ...HANDOFF(n, agent), toolUseId: tu });
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ runId: 'r-904', iid: 904, project: 'p', title: 't', url: 'u', createdAt: 1000, status: 'done', stoppedAt: 8000,
+    phases: [
+      { phase: 'ticket', lap: 0, status: 'aborted', startedAt: 1000, endedAt: 3000, model: 'm', turns: 1, handoffs: [h(1, 'solo-design', 'tuA')] },
+      { phase: 'ticket', lap: 1, status: 'ok', startedAt: 3000, endedAt: 7000, model: 'm', turns: 2, handoffs: [h(1, 'backend-reviewer-agent', 'tuB'), h(2, 'frontend-reviewer-agent', 'tuC')] },
+    ] }));
+  writeFileSync(join(dir, 'evals.json'), JSON.stringify({ iid: 904, rounds: [
+    { ...ROUND(1, 'solo-design', 'design', true), toolUseId: 'tuA' },
+    { ...ROUND(2, 'backend-reviewer-agent', 'review', false), toolUseId: 'tuB' },
+    { ...ROUND(3, 'frontend-reviewer-agent', 'review', true), toolUseId: 'tuC' }] }));
+  const m = buildReportModel(dir)!;
+  const rows = (lap: number) => m.phases[lap]!.sessions.filter((r) => r.kind === 'handoff').map((r) => [r.label, r.eval]);
+  assert.deepEqual(rows(0), [['solo-design', 'pass']]);
+  assert.deepEqual(rows(1), [['backend-reviewer-agent', 'failed'], ['frontend-reviewer-agent', 'pass']], 'by tool use id, not by the per-attempt number');
+});

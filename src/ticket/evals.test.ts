@@ -47,8 +47,8 @@ test('stageOf: Solo\'s six by name, implement agents by the layer map, reviewers
 test('isStepDispatch reads the step number from the brief; isRepair sees an eval line in the brief', () => {
   assert.equal(isStepDispatch('Implement plan step 3 of the plan file'), 3);
   assert.equal(isStepDispatch('[BLOCKER] apps/x.py:3 — fix this'), null);
-  assert.equal(isRepair('do it again\neval: failed — plan: AC-2 is cited by no step'), true);
-  assert.equal(isRepair('do it'), false);
+  assert.equal(isRepair('do it again\neval: failed — plan: AC-2 is cited by no step', 'plan'), true);
+  assert.equal(isRepair('do it', 'plan'), false);
 });
 
 test('an agent that is not graded gets null; a repair is attempt 1 and carries repaired or unresolved', () => {
@@ -257,4 +257,87 @@ test('mr: result-file-invalid, mr-line-missing, left-open-mismatch', () => {
   const r = gradeHandoff(entry('solo-mr', 'mr: !5 https://g/x/-/merge_requests/5'), g.ctx)!;
   assert.deepEqual(kinds(r), ['left-open-mismatch']);
   assert.match(r.issues[0]!.detail, /backend-reviewer-agent/);
+});
+
+// ------------------------------------------------------------- review fixes
+
+test('implement: a repair of an already-committed step owes no commit', () => {
+  const f = planFx();
+  const r = gradeHandoff(entry('backend-agent', 'lint: clean\ntests: passed 3', { brief: 'Implement plan step 1 again\neval: failed — implement: no lint: line in the report', facts: 'git: no new commit' }), f.ctx)!;
+  assert.deepEqual(kinds(r), []);
+  assert.equal(r.attempt, 1);
+});
+
+test('reproduce and verify accept absolute paths under the artifacts dir, and refuse one outside it', () => {
+  const f = fx(); f.file('9-repro.md', 'seen'); f.file('repro-1.png', 'png');
+  assert.deepEqual(kinds(gradeHandoff(entry('solo-reproduce', `verdict: reproduced\nevidence: ${join(f.art, 'repro-1.png')}`), f.ctx)), []);
+  const outside = gradeHandoff(entry('solo-reproduce', 'verdict: reproduced\nevidence: /etc/hosts'), f.ctx)!;
+  assert.deepEqual(kinds(outside), ['evidence-missing']);
+  const g = fx(); g.file('cases.json', JSON.stringify([{ id: 'C1', title: 'a', verdict: 'pass', note: `see \`${join(g.art, 'C1.png')}\`` }])); g.file('C1.png', 'png');
+  assert.deepEqual(kinds(gradeHandoff(entry('solo-verify', 'pass: 1 fail: 0 blocked: 0 skipped: 0'), g.ctx)), []);
+});
+
+test('reproduce: evidence files separated by spaces or "and" are each checked', () => {
+  const f = fx(); f.file('9-repro.md', 'seen'); f.file('a.png', 'x'); f.file('b.png', 'x');
+  assert.deepEqual(kinds(gradeHandoff(entry('solo-reproduce', 'verdict: reproduced\nevidence: `a.png` and `b.png`'), f.ctx)), []);
+});
+
+test('review: backticked or bolded paths, dashes in paths, and bulleted findings all parse', () => {
+  const f = fx(); f.ctx.git = { filesIn: () => [], diffNames: () => ['frontend/src/my-component/Foo.js', 'apps/x/views.py'] };
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-reviewer-agent', '[BLOCKER] `apps/x/views.py:42` — null'), f.ctx)), []);
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-reviewer-agent', '- [SUGGESTION] **frontend/src/my-component/Foo.js:3** — rename'), f.ctx)), []);
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-reviewer-agent', '[SUGGESTION] frontend/src/other-thing/Bar.js:3 — rename'), f.ctx)), ['finding-path-unknown']);
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-reviewer-agent', '- Clean — nothing'), f.ctx)), []);
+});
+
+test('implement: a path no layer claims belongs to the first layer, as the orchestrator is told', () => {
+  const f = planFx(); f.ctx.git = { filesIn: () => ['apps/people/models.py', 'requirements/base.txt'], diffNames: () => [] };
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-agent', IMPL_REPORT, { brief: 'plan step 1', facts: STEP_FACTS }), f.ctx)), []);
+  const g = planFx(); g.ctx.git = { filesIn: () => ['frontend/src/components/People/Badge.js', 'requirements/base.txt'], diffNames: () => [] };
+  const r = gradeHandoff(entry('frontend-agent', 'commit: abc1234 step 2: badge\nlint: clean\ntests: passed 1', { brief: 'plan step 2', facts: 'git: abc1234 step 2: badge\ngit: 2 files changed' }), g.ctx)!;
+  assert.deepEqual(kinds(r), ['commit-outside-layer'], 'a frontend step touching a backend-owned file is outside');
+});
+
+test('isRepair is stage-aware: an eval line about another stage does not make this dispatch a repair', () => {
+  assert.equal(isRepair('write the MR\neval: failed — plan: AC-2 is covered by no step', 'mr'), false);
+  assert.equal(isRepair('plan again\neval: failed — plan: AC-2 is covered by no step', 'plan'), true);
+  const f = fx(); f.file('9-result.json', JSON.stringify(RESULT));
+  const r = gradeHandoff(entry('solo-mr', 'mr: !5 https://g/x', { brief: 'open the MR\neval: failed — plan: AC-2 is covered by no step' }), f.ctx)!;
+  assert.equal(r.attempt, 0);
+});
+
+test('verify: a malformed cases.json is one cases-file-invalid issue, never a throw', () => {
+  const f = fx(); f.file('cases.json', '{not json');
+  assert.deepEqual(kinds(gradeHandoff(entry('solo-verify', 'pass: 1 fail: 0 blocked: 0 skipped: 0'), f.ctx)), ['cases-file-invalid']);
+});
+
+test('design: criteria-unnumbered names only lines inside the Acceptance criteria section; a missing heading is reported once', () => {
+  const f = fx(); f.file('9-design.md', DESIGN.replace('AC-1 ', '').replace('AC-2 ', '') + '\n- a stray bullet under Unknowns\n');
+  const r = gradeHandoff(entry('solo-design', 'x'), f.ctx)!;
+  const detail = r.issues.find((i) => i.kind === 'criteria-unnumbered')!.detail;
+  assert.match(detail, /line 5, 6$/);
+  const g = fx(); g.file('9-design.md', '## Code path\n\nx\n\n## UI path\n\ny\n\n## Blast radius\n\nz\n\n## Unknowns\n\nw\n');
+  const k = kinds(gradeHandoff(entry('solo-design', 'x'), g.ctx));
+  assert.ok(k.includes('heading-missing') && !k.includes('criteria-missing'));
+});
+
+test('tolerant contracts: bold or backticked AC ids, nested sub-bullets, a hyphen or colon after Step, a count before the tests verdict, an index further down the step', () => {
+  const design = DESIGN.replace('1. AC-1 part-time staff show a badge\n2. AC-2 the filter has a part-time option\n', '1. **AC-1** part-time staff show a badge\n   - a sub-point\n2. `AC-2` the filter has a part-time option\n');
+  const plan = PLAN.replace('## Step 1 — Add the field\nlayer: backend', '## Step 1: Add the field\n\nOne line of summary first.\n\nlayer: backend').replace('## Step 2 — Show the badge', '## Step 2 - Show the badge');
+  const f = planFx(plan, design);
+  assert.deepEqual(readCriteria(join(f.art, '9-design.md')), { ids: ['AC-1', 'AC-2'] });
+  assert.deepEqual(kinds(gradeHandoff(entry('solo-plan', PLAN_REPORT), f.ctx)), []);
+  f.ctx.git = { filesIn: () => ['apps/people/models.py'], diffNames: () => [] };
+  assert.deepEqual(kinds(gradeHandoff(entry('backend-agent', 'commit: abc1234 step 1: x\nlint: clean\ntests: 12 passed', { brief: 'plan step 1', facts: STEP_FACTS }), f.ctx)), []);
+});
+
+test('a dispatch that failed or was interrupted is not graded', () => {
+  const f = fx();
+  assert.equal(gradeHandoff(entry('solo-design', '', { status: 'failed' }), f.ctx), null);
+  assert.equal(gradeHandoff(entry('solo-design', '', { status: 'interrupted' }), f.ctx), null);
+});
+
+test('the round carries the dispatch\'s tool use id when the context has it', () => {
+  const f = fx(); f.file('9-design.md', DESIGN);
+  assert.equal(gradeHandoff(entry('solo-design', 'x'), { ...f.ctx, toolUseId: 'tu9' })!.toolUseId, 'tu9');
 });

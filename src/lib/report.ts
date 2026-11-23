@@ -603,7 +603,9 @@ function sessionRows(records: PhaseRecord[], rounds: EvalRound[] = []): { perAtt
     const mine = run.rows.filter((r) => r.lap === i);
     if (!mine.some((r) => r.kind !== 'other')) return [];
     return mine.map((r) => {
-      const own = r.kind === 'handoff' && r.n !== null ? rounds.filter((x) => x.n === r.n && !x.earlier) : [];
+      // Joined on the dispatch's tool_use id; a record written before the id existed falls back to the number.
+      const own = r.kind !== 'handoff' ? []
+        : rounds.filter((x) => !x.earlier && (x.toolUseId !== undefined ? x.toolUseId === r.toolUseId : r.n !== null && x.n === r.n));
       return {
         ...r, lap: rec.lap,
         label: clean(r.label, 80), description: clean(r.description, ARG_LIMIT),

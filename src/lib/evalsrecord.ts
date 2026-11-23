@@ -28,6 +28,8 @@ export interface EvalRound {
   issues: EvalIssue[];
   repaired: boolean;
   unresolved: boolean;
+  /** The dispatch's tool_use id — the stable key the dashboard joins on; absent on records written before it existed. */
+  toolUseId?: string;
   /** Set on rounds carried from an earlier run of the ticket. */
   earlier?: true;
   /** Why a check was skipped, e.g. 'criteria: none' | 'criteria: unreadable'. */

@@ -233,5 +233,12 @@ test('the contracts the stage evals grade are stated to the agents and exported 
   assert.deepEqual([...DESIGN_HEADINGS], ['Acceptance criteria', 'Code path', 'UI path', 'Blast radius', 'Unknowns']);
   assert.ok(STEP_HEADING_RE.test('## Step 3 — Add the column') && !STEP_HEADING_RE.test('### Step 3 — Add the column'));
   assert.ok(CRITERION_RE.test('1. AC-1 the list shows part-time staff') && CRITERION_RE.test('- AC-2 x') && !CRITERION_RE.test('1. The user sees the list'));
-  assert.ok(TESTS_LINE_RE.test('tests: passed 12') && TESTS_LINE_RE.test('tests: pre-existing — 1 fails on origin/dev too') && !TESTS_LINE_RE.test('tests: 12 passed'));
+  assert.ok(TESTS_LINE_RE.test('tests: passed 12') && TESTS_LINE_RE.test('tests: pre-existing — 1 fails on origin/dev too') && TESTS_LINE_RE.test('tests: 12 passed') && !TESTS_LINE_RE.test('tests: all good'));
+});
+
+test('the eval rule says a fix handoff is never re-dispatched for an eval line, a repair of a committed step owes no commit, and the verify counts cover the whole file', async () => {
+  const o = orchestratorPrompt(ctx);
+  assert.ok(/eval:[^.]*fix handoff[^.]*never (re-)?dispatched/i.test(o) || /fix handoff[^.]*eval:[^.]*recorded only/i.test(o), 'fix handoffs are recorded only');
+  assert.ok(/repair[^.]*step[^.]*(owes no commit|no new commit[^.]*is not a failed handoff)/i.test(o), 'a repair of a committed step is judged by its eval lines');
+  assert.ok(stageAgents(ctx)['solo-verify'].prompt.includes('every case in'), 'the counts line tallies every case in cases.json');
 });
