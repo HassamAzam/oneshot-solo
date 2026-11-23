@@ -250,3 +250,34 @@ test('the run page: rows that add up to the SDK\'s total leave the sum unmarked,
   assert.equal(partial.phases[0]!.sdk, null);
   assert.equal(drawn(renderHtml(partial)).all().some((r) => r.className.split(' ').includes('ssdk')), false);
 });
+
+const HANDOFF = (n: number, agent: string) => ({ n, toolUseId: `tu${n}`, agentId: `a${n}`, agent, description: agent, model: 'claude-opus-5-5', status: 'completed', startedAt: 1000 + n, endedAt: 2000 + n, durationMs: 1000, turns: 3, toolUses: 2, tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, exact: true, contextTokens: 10, briefChars: 5, reportChars: 5 });
+const ROUND = (n: number, agent: string, stage: string, pass: boolean, attempt = 0) => ({ n, agent, stage, attempt, at: 't', pass, issues: pass ? [] : [{ kind: 'k', detail: `d${n}` }], repaired: attempt === 1 && pass, unresolved: attempt === 1 && !pass });
+function evalsRun(name: string, evals: string | null): string {
+  const dir = join(RUNS, name); mkdirSync(join(dir, 'transcripts'), { recursive: true });
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ runId: `r-${name}`, iid: Number(name), project: 'p', title: 't', url: 'u', createdAt: 1000, status: 'done', stoppedAt: 8000,
+    phases: [{ phase: 'ticket', lap: 0, status: 'ok', startedAt: 1000, endedAt: 7000, model: 'claude-fable-5-1', turns: 2, handoffs: [HANDOFF(1, 'solo-design'), HANDOFF(2, 'solo-plan')] }] }));
+  if (evals !== null) writeFileSync(join(dir, 'evals.json'), evals);
+  return dir;
+}
+
+test('the run page model joins eval rounds to the Sessions rows and sums them for the header', () => {
+  const dir = evalsRun('901', JSON.stringify({ iid: 901, rounds: [ROUND(1, 'solo-design', 'design', true), ROUND(2, 'solo-plan', 'plan', false)] }));
+  const m = buildReportModel(dir)!;
+  assert.deepEqual(m.sessions.evals, { graded: 2, passed: 1, repaired: 0, unresolved: 0 });
+  const rows = m.phases[0]!.sessions.filter((r) => r.kind === 'handoff');
+  assert.deepEqual(rows.map((r) => r.eval), ['pass', 'failed']);
+  assert.deepEqual(rows[1]!.evalIssues, [{ kind: 'k', detail: 'd2' }]);
+  const html = renderHtml(m);
+  assert.ok(html.includes('evals <b>1/2</b>'), 'the header count');
+  assert.ok(html.includes('Jam · non-deterministic · one orchestrator'), 'the top bar');
+  assert.ok(html.includes("'Eval'"), 'the Sessions column');
+});
+
+test('a malformed evals.json reads as unreadable and the page still builds; no file is null', () => {
+  const m = buildReportModel(evalsRun('902', '{nope'))!;
+  assert.equal(m.sessions.evals, 'unreadable');
+  assert.ok(renderHtml(m).includes('evals: unreadable'));
+  assert.equal(buildReportModel(evalsRun('903', null))!.sessions.evals, null);
+  assert.deepEqual(buildReportModel(evalsRun('903', null))!.phases[0]!.sessions.filter((r) => r.kind === 'handoff').map((r) => r.eval), [null, null]);
+});

@@ -43,9 +43,11 @@ import { RUNS_ARCHIVE, artifactFiles, envOr, runDir } from './config.js';
 import { readJournalFrom, type PhaseRecord, type RunJournal, type TokenCount } from './journal.js';
 import { log } from './log.js';
 import {
-  attemptTelemetry, attemptTokens, checkpointOf, fmtDuration, fmtTokens, runSessions, runSummary,
+  attemptTelemetry, attemptTokens, checkpointOf, evalsSummaryOf, fmtDuration, fmtTokens, runSessions, runSummary,
   type RunSummary, type SessionRow,
 } from './telemetry.js';
+import { readEvals, verdictOf, type EvalRound, type EvalsSummary } from './evalsrecord.js';
+import { TOPBAR_STYLE, currentTopBar } from './dashboardid.js';
 import { stripHandback } from './transcript.js';
 
 /**
@@ -290,6 +292,8 @@ export interface ReportModel {
   sessions: {
     total: TokenCount; costUsd: number | null; partial: boolean; handoffs: number;
     orchestratorShare: number | null; guardDenials: number;
+    /** The stage evals summed (src/lib/evalsrecord.ts); 'unreadable' for a malformed record, null for none. */
+    evals: EvalsSummary | 'unreadable' | null;
   };
   generatedAt: number;
 }
@@ -589,7 +593,7 @@ function measured(records: PhaseRecord[], tees: string[]): PhaseRecord[] {
  * by position for the split and given their own lap back afterwards. Every
  * string in a row came from a model or a ticket and goes through clean().
  */
-function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; sdk: Array<PhaseReport['sdk']>; run: ReturnType<typeof runSessions> } {
+function sessionRows(records: PhaseRecord[], rounds: EvalRound[] = []): { perAttempt: SessionRow[][]; sdk: Array<PhaseReport['sdk']>; run: ReturnType<typeof runSessions> } {
   const run = runSessions(records.map((rec, i) => ({ ...rec, lap: i })));
   const sdk = records.map((_, i) => {
     const chain = run.chains.find((c) => c.lap === i);
@@ -598,11 +602,15 @@ function sessionRows(records: PhaseRecord[]): { perAttempt: SessionRow[][]; sdk:
   const perAttempt = records.map((rec, i) => {
     const mine = run.rows.filter((r) => r.lap === i);
     if (!mine.some((r) => r.kind !== 'other')) return [];
-    return mine.map((r) => ({
-      ...r, lap: rec.lap,
-      label: clean(r.label, 80), description: clean(r.description, ARG_LIMIT),
-      model: clean(r.model, 80), status: clean(r.status, 40), toolUseId: r.toolUseId === null ? null : clean(r.toolUseId, 80),
-    }));
+    return mine.map((r) => {
+      const own = r.kind === 'handoff' && r.n !== null ? rounds.filter((x) => x.n === r.n && !x.earlier) : [];
+      return {
+        ...r, lap: rec.lap,
+        label: clean(r.label, 80), description: clean(r.description, ARG_LIMIT),
+        model: clean(r.model, 80), status: clean(r.status, 40), toolUseId: r.toolUseId === null ? null : clean(r.toolUseId, 80),
+        eval: verdictOf(own), evalIssues: (own.at(-1)?.issues ?? []).map((i) => ({ kind: clean(i.kind, 40), detail: clean(i.detail, ARG_LIMIT) })),
+      };
+    });
   });
   return { perAttempt, sdk, run };
 }
@@ -672,7 +680,8 @@ export function buildReportModel(dir: string): ReportModel | null {
       const file = `${rec.phase}-lap${rec.lap}.jsonl`;
       return unused.delete(file) ? file : '';
     });
-    const { perAttempt, sdk, run } = sessionRows(measured(records, found.map((f) => (f ? join(transcripts, f) : ''))));
+    const record = readEvals(dir);
+    const { perAttempt, sdk, run } = sessionRows(measured(records, found.map((f) => (f ? join(transcripts, f) : ''))), record && record !== 'unreadable' ? record.rounds : []);
     const parsed: ParsedTranscript[] = [];
     const phases: PhaseReport[] = records.map((rec, i) => {
       const p = found[i] ? readTranscript(join(transcripts, found[i]!)) : EMPTY;
@@ -695,6 +704,7 @@ export function buildReportModel(dir: string): ReportModel | null {
         total: run.total, costUsd: run.costUsd, partial: run.partial, handoffs: run.handoffs,
         orchestratorShare: run.orchestratorShare,
         guardDenials: parsed.reduce((n, p) => n + p.guardDenials, 0),
+        evals: evalsSummaryOf(dir),
       },
     };
   } catch (err) {
@@ -756,6 +766,9 @@ td.err{color:#a3341f;max-width:340px;overflow-wrap:anywhere}
 .pill.running,.pill.claimed{background:#dde9f9;color:#1d4f8a}
 .pill.failed,.pill.refused,.pill.blocked,.pill.aborted{background:#fadfd9;color:#8f2c17}
 .pill.warned,.pill.unrecorded,.pill.infra{background:#fdf1cf;color:#7a5606}
+.pill.eval-pass,.pill.eval-repaired{background:#dff3e2;color:#20603a}
+.pill.eval-failed{background:#fdf1cf;color:#7a5606}
+.pill.eval-unresolved{background:#fadfd9;color:#8f2c17}
 .pill.skipped,.pill.parked{background:#e6e9ed;color:#5b636d}
 .est{color:#8a929c;font-size:11px}
 td.cps{color:#4a6f9e;font-size:12px}
@@ -894,9 +907,14 @@ function tokenCells(row,r,why){
 }
 function money(v){return v==null?'—':'$'+v.toFixed(2);}
 function orDash(v){return v==null?'—':String(v);}
-var SESSION_COLS=['#','session','model','started','time','turns','tools','in','out','cache read','cache write','est. $','status'];
-function handoffDetail(a){
+var SESSION_COLS=['#','session','model','started','time','turns','tools','in','out','cache read','cache write','est. $','status','Eval'];
+function handoffDetail(a,r){
   var box=el('div','handoff');
+  if(r&&r.evalIssues&&r.evalIssues.length){
+    var ev=el('div','e');ev.appendChild(el('span','k','eval'));
+    ev.appendChild(body({kind:'text',text:r.evalIssues.map(function(i){return i.kind+' — '+i.detail;}).join('\\n')}));
+    box.appendChild(ev);
+  }
   [['brief',a.brief],['report',a.report]].forEach(function(pair){
     var d=el('div','e');
     d.appendChild(el('span','k',pair[0]));
@@ -920,13 +938,15 @@ function sessionRow(tb,r,p){
   cell(row,'num',money(r.costUsd));
   var st=cell(row,null,'');
   if(r.status)st.appendChild(el('span','pill '+r.status,r.status));
+  var ev=cell(row,null,'');
+  if(r.eval)ev.appendChild(el('span','pill eval-'+r.eval,r.eval));else ev.textContent='—';
   tb.appendChild(row);
   if(r.kind!=='handoff')return;
   var a=p.agents.filter(function(x){return x.toolUseId===r.toolUseId;})[0];
   var more=el('tr','hidden');
   var host=cell(more,null,'');
   host.colSpan=SESSION_COLS.length;
-  if(a)host.appendChild(handoffDetail(a));else host.appendChild(el('div','handoff none','No brief or report in the transcript.'));
+  if(a)host.appendChild(handoffDetail(a,r));else host.appendChild(el('div','handoff none','No brief or report in the transcript.'));
   row.addEventListener('click',function(){more.classList.toggle('hidden');row.classList.toggle('open');});
   tb.appendChild(more);
 }
@@ -1049,6 +1069,9 @@ function headerHtml(m: ReportModel): string {
   bits.push(`<span><b>${m.sessions.handoffs}</b> handoffs</span>`);
   if (share !== null) bits.push(`<span>orchestrator share <b>${Math.round(share * 100)}%</b></span>`);
   bits.push(`<span>guard denials <b>${m.sessions.guardDenials}</b></span>`);
+  const ev = m.sessions.evals;
+  if (ev === 'unreadable') bits.push('<span class="warn">evals: unreadable</span>');
+  else if (ev) bits.push(`<span>evals <b>${ev.passed + ev.repaired}/${ev.graded}</b>${ev.unresolved ? ` <span class="warn">unresolved ${ev.unresolved}</span>` : ''}</span>`);
   if (m.mrUrl) bits.push(`<span><a href="${escapeHtml(m.mrUrl)}">MR !${m.mrIid ?? ''}</a></span>`);
   bits.push(`<span>merged <b>${m.merged ? 'yes' : 'no'}</b></span>`);
   for (const a of m.artifacts) bits.push(`<span><a href="${escapeHtml(a.href)}">${escapeHtml(a.name)}</a></span>`);
@@ -1068,8 +1091,9 @@ export function renderHtml(m: ReportModel): string {
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>oneshot run #${m.iid}</title>
-<style>${STYLE}</style></head>
+<style>${STYLE}${TOPBAR_STYLE}</style></head>
 <body>
+${currentTopBar()}
 ${headerHtml(m)}
 <main>
 <table><thead><tr>${cols.map((c) => `<th>${c}</th>`).join('')}</tr></thead>

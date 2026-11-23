@@ -34,6 +34,7 @@ import { RUNS_ARCHIVE, TICK_MS, envOr, runDir } from '../src/lib/config.js';
 import { conductorLive, enqueue, queued, startConductor } from '../src/lib/queue.js';
 import { buildReportModel, renderHtml } from '../src/lib/report.js';
 import { allRuns, fmtDuration, fmtTokens, type RunSummary } from '../src/lib/telemetry.js';
+import { TOPBAR_STYLE, topBar } from '../src/lib/dashboardid.js';
 
 const PORT = Number(envOr('ONESHOT_DASHBOARD_PORT', '8787'));
 /** Loopback unless told otherwise; off loopback a token is required (refusalForBinding). */
@@ -99,6 +100,13 @@ function mrCell(r: RunSummary): string {
   if (!r.mrUrl || !/^https?:\/\//.test(r.mrUrl)) return '';
   const link = `<a href="${esc(r.mrUrl)}">${esc(r.mrUrl.replace(/^.*\//, '!'))}</a>`;
   return r.merged ? `${link} <span class="tag">merged</span>` : link;
+}
+
+/** The index's Evals cell: passed/graded, with the unresolved count in amber. */
+function evalsCell(ev: RunSummary['evals']): string {
+  if (ev === null) return '—';
+  if (ev === 'unreadable') return '<span class="warn">unreadable</span>';
+  return `${ev.passed + ev.repaired}/${ev.graded}${ev.unresolved ? ` <span class="warn">${ev.unresolved} unresolved</span>` : ''}`;
 }
 
 /** A ticket number as typed: digits only, above zero. Null for anything else. */
@@ -181,6 +189,7 @@ export function index(params: URLSearchParams = new URLSearchParams()): string {
       <td class="num">${r.turns}</td>
       <td class="num">${r.handoffs}</td>
       <td class="num">${r.orchestratorShare === null ? '—' : `${Math.round(r.orchestratorShare * 100)}%`}</td>
+      <td class="num">${evalsCell(r.evals)}</td>
       <td class="num">${esc(fmtTokens(r.tokens))}</td>
       <td class="mr">${mrCell(r)}</td>
       <td class="dim">${esc(AGE(r.createdAt))}</td>
@@ -221,8 +230,9 @@ export function index(params: URLSearchParams = new URLSearchParams()): string {
   .notice { margin: 0 0 1rem; padding: .5rem .75rem; border-radius: 6px;
             background: color-mix(in srgb, #2563eb 14%, transparent) }
   .queue { margin: 0 0 1.25rem } .queue ul { margin: .25rem 0 0; padding-left: 1.25rem }
-  tr.live td { background: color-mix(in srgb, #2563eb 7%, transparent) }
+  tr.live td { background: color-mix(in srgb, #2563eb 7%, transparent) }${TOPBAR_STYLE}
 </style>
+${topBar(HOST, PORT)}
 <h1>Oneshot runs</h1>
 <p class="sub">${list.length} run${list.length === 1 ? '' : 's'} — click a ticket for its attempts, checkpoints and transcript. Tokens are estimates. Refresh for current state.</p>
 ${notices.map((n) => `<p class="notice">${n}</p>`).join('\n')}
@@ -236,7 +246,7 @@ ${waiting.length ? `<div class="queue"><b>queued</b>${conductor.live ? '' : ' �
   <ul>${waiting.map((q) => `<li>#${q.iid} · queued ${esc(AGE(q.requestedAt))} · from ${esc(q.by)}</li>`).join('')}</ul>
 </div>` : ''}
 ${list.length ? `<table>
-  <tr><th>#</th><th>Title</th><th>Status</th><th>Duration</th><th>Attempts</th><th>Turns</th><th>Handoffs</th><th>Orch. share</th><th>Tokens (est.)</th><th>MR</th><th>When</th></tr>
+  <tr><th>#</th><th>Title</th><th>Status</th><th>Duration</th><th>Attempts</th><th>Turns</th><th>Handoffs</th><th>Orch. share</th><th>Evals</th><th>Tokens (est.)</th><th>MR</th><th>When</th></tr>
   ${list.map(row).join('')}
 </table>` : '<p class="empty">No runs yet. Type a ticket number above and press Run, or label a ticket <code>Loop</code>.</p>'}`;
 }

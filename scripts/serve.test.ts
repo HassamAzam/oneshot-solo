@@ -96,3 +96,17 @@ test('sameOrigin off loopback: the page must come from the host the browser addr
   assert.equal(sameOrigin({ origin: 'http://evil.example:8788', host: 'evil.example:8788' }, 8788, '172.30.1.64'), false, 'a forged Host header does not make a foreign page ours');
   assert.equal(sameOrigin({ origin: 'http://localhost:8787', host: 'localhost:8787' }, 8787, '127.0.0.1'), true);
 });
+
+test('the index carries the top bar and an Evals column with each run\'s count', async () => {
+  const { index } = await import('./serve.js');
+  mkdirSync(join(RUNS, '7'), { recursive: true });
+  writeFileSync(join(RUNS, '7', 'run.json'), JSON.stringify({ runId: 'r-7', iid: 7, project: 'erp', title: 'seven', url: 'u', createdAt: 70, status: 'done', stoppedAt: 80, phases: [] }));
+  writeFileSync(join(RUNS, '7', 'evals.json'), JSON.stringify({ iid: 7, rounds: [
+    { n: 1, agent: 'solo-design', stage: 'design', attempt: 0, at: 't', pass: true, issues: [], repaired: false, unresolved: false },
+    { n: 2, agent: 'solo-plan', stage: 'plan', attempt: 0, at: 't', pass: false, issues: [{ kind: 'k', detail: 'd' }], repaired: false, unresolved: false },
+    { n: 3, agent: 'solo-plan', stage: 'plan', attempt: 1, at: 't', pass: false, issues: [{ kind: 'k', detail: 'd' }], repaired: false, unresolved: true }] }));
+  const html = index();
+  assert.ok(html.includes('Jam · non-deterministic · one orchestrator'));
+  assert.ok(html.includes('<th>Evals</th>'));
+  assert.ok(/1\/2[^<]*<span class="warn">1 unresolved<\/span>/.test(html), 'passed/graded with the unresolved count in amber');
+});

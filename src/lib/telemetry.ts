@@ -11,6 +11,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RUNS, RUNS_ARCHIVE } from './config.js';
+import { readEvals, summarise, type EvalIssue, type EvalsSummary } from './evalsrecord.js';
 import {
   pidAlive, readJournalFrom, type HandoffRecord, type OrchestratorUsage, type PhaseRecord, type RunJournal, type TokenCount,
 } from './journal.js';
@@ -368,6 +369,9 @@ export interface SessionRow {
   /** An estimate: the SDK's per-model `costUSD` split by weighted tokens. Null when the chain has no SDK total or the row's model is not in it. */
   costUsd: number | null;
   toolUseId: string | null;
+  /** The stage eval's verdict for this handoff (src/lib/evalsrecord.ts verdictOf); null for the orchestrator, an ungraded agent, or no record. */
+  eval: 'pass' | 'repaired' | 'unresolved' | 'failed' | null;
+  evalIssues: EvalIssue[];
 }
 
 /** A chain that ended with a result frame: the SDK's own total, and whether the chain's rows add up to it. */
@@ -441,14 +445,14 @@ function attemptRows(p: PhaseRecord): SessionRow[] {
       lap: p.lap, kind: 'orchestrator', n: null, label: 'orchestrator', description: '', model: o.model, status: p.status,
       startedAt: p.startedAt ?? null,
       durationMs: p.startedAt !== undefined && p.endedAt !== undefined ? Math.max(0, p.endedAt - p.startedAt) : null,
-      turns: o.turns, toolUses: null, tokens: o.tokens, exact: o.exact, costUsd: null, toolUseId: null,
+      turns: o.turns, toolUses: null, tokens: o.tokens, exact: o.exact, costUsd: null, toolUseId: null, eval: null, evalIssues: [],
     });
   }
   for (const h of p.handoffs ?? []) {
     rows.push({
       lap: p.lap, kind: 'handoff', n: h.n, label: h.agent, description: h.description, model: h.model, status: h.status,
       startedAt: h.startedAt, durationMs: h.durationMs, turns: h.turns, toolUses: h.toolUses, tokens: h.tokens, exact: h.exact,
-      costUsd: null, toolUseId: h.toolUseId,
+      costUsd: null, toolUseId: h.toolUseId, eval: null, evalIssues: [],
     });
   }
   return rows;
@@ -504,7 +508,7 @@ export function runSessions(phases: PhaseRecord[]): RunSessions {
     const entries = modelEntries(last);
     const other: SessionRow = {
       lap: last.lap, kind: 'other', n: null, label: 'other', description: '', model: '', status: '',
-      startedAt: null, durationMs: null, turns: null, toolUses: null, tokens: null, exact: false, costUsd: null, toolUseId: null,
+      startedAt: null, durationMs: null, turns: null, toolUses: null, tokens: null, exact: false, costUsd: null, toolUseId: null, eval: null, evalIssues: [],
     };
     if (entries) {
       const chainTotal = entries.reduce((t, [, u]) => addTokens(t, modelTokens(u)), zeroTokens());
@@ -551,6 +555,14 @@ export interface RunSummary {
   handoffs: number;
   /** See RunSessions.orchestratorShare. */
   orchestratorShare: number | null;
+  /** The stage evals summed; 'unreadable' for a malformed record, null for none. */
+  evals: EvalsSummary | 'unreadable' | null;
+}
+
+/** The run's eval record summed, read from its directory. */
+export function evalsSummaryOf(dir: string): EvalsSummary | 'unreadable' | null {
+  const rec = readEvals(dir);
+  return rec === null || rec === 'unreadable' ? rec : summarise(rec.rounds);
 }
 
 /**
@@ -603,6 +615,7 @@ export function runSummary(j: RunJournal, dir: string, archived: string | null =
     costUsd: runCost(phases),
     mrUrl: j.mrUrl ?? null, merged: j.merged === true, live, archived,
     handoffs: sessions.handoffs, orchestratorShare: sessions.orchestratorShare,
+    evals: evalsSummaryOf(dir),
   };
 }
 
