@@ -148,6 +148,9 @@ Check, on that page and the ticket:
 - [ ] **Guard denials 0** — the header count. A denial is a dispatch the guard refused.
       A refused dispatch never started, so it is not in the ledger: open the attempt's
       transcript on the run page and read the refused `Agent` call and the guard's reason.
+- [ ] **Evals all pass or repaired** — the header's `evals` count equals its graded count and
+      shows no `unresolved`; an unresolved grade is under **Eval notes** on the MR and the
+      ticket note, and the row's findings open under the handoff on the run page.
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
       `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
       draft. A problem here is named in the ticket note.

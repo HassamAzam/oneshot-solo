@@ -141,8 +141,10 @@ in flight first, marked `● running`. To drop a queued ticket, delete its file 
 - `npm run dashboard` — <http://localhost:8787> (loopback only; `ONESHOT_DASHBOARD_PORT`
   moves it; `ONESHOT_DASHBOARD_HOST=0.0.0.0` binds every interface, which refuses to start
   unless `ONESHOT_DASHBOARD_TOKEN` is set, and then every request needs Basic auth with the
-  token as the password). The index lists every run, with `Handoffs` and `Orch. share` columns that are
-  live for a run in flight. `/run/<iid>` shows each attempt's **Sessions** table (below),
+  token as the password). Every page opens with the top bar `Jam · non-deterministic · one
+  orchestrator · <host>:<port>`: this is Solo's dashboard, told apart from oneshot's (*Score*)
+  by name and port. The index lists every run, with `Handoffs`, `Orch. share` and `Evals`
+  (passed/graded, unresolved in amber) columns that are live for a run in flight. `/run/<iid>` shows each attempt's **Sessions** table (below),
   where context was compacted, and the whole transcript, agents attributed.
   `/artifacts/<iid>/<file>` serves the ticket file, the ledger, the design, the plan, the
   reproduction and verify notes and the screenshots.
@@ -151,11 +153,15 @@ in flight first, marked `● running`. To drop a queued ticket, delete its file 
 Every attempt's page has a **Sessions** table: the orchestrator, each handoff in order,
 *other*, and a total. Each row has its model, start, time, turns, tool uses, the four token
 counts (in, out, cache read, cache write), an estimated cost and a status; a handoff row
-opens to the brief that went out and the report that came back. Under the total, the last
+opens to the brief that went out, the report that came back and, when the stage's eval
+failed, its findings. The **Eval** column is the stage's grade: `pass`, `repaired` (failed,
+then passed on the repair), `unresolved` (failed twice) or `failed` (the repair is pending);
+`—` for the orchestrator and an ungraded agent. Under the total, the last
 attempt of a session shows **SDK total**: the SDK's own four counts for that attempt and
 every attempt it resumed. The total is marked when the rows add up to something else. The
 header adds the number of handoffs, the orchestrator's share of the run by weighted tokens,
-and guard denials.
+guard denials, and `evals <passed>/<graded>` with the unresolved count when there is one
+(`evals: unreadable` when the record file is malformed).
 
 - A `~` before a count marks an estimate: that session's own transcript could not be read
   or was incomplete. A run whose stream recorded no transcript paths shows estimates
@@ -262,6 +268,25 @@ merge.
 `ManifestStaticFilesStorage` with `DEBUG=False`, so every `{% static %}` page fails until
 `collectstatic` has run. It runs once in the seed and every worktree links the result,
 like `venv` and `node_modules`.
+
+## Evals
+
+Every stage is graded by conductor code the moment its report comes back, against the
+contract the agent was given, with no model and no network: reproduce (a verdict line, the
+repro file, its evidence files on disk), design (every heading; the **Acceptance criteria**
+numbered `AC-1`, `AC-2`, …), plan (`## Step <n>` headings matching the report, known layers,
+files in the worktree or under their layer, every criterion on some step's `covers:` line, a
+`migrations:` line), each implement step (a commit inside its layer, `step <n>:` subjects,
+`lint:` and `tests:` lines, no unowned test failure), cases (a valid list, the count, unique
+ids, no premature verdicts, every criterion covered), review (findings or the clean line,
+paths in the diff), verify (known verdicts, no orphan ids, a note per verdict, screenshots on
+disk, the counts line) and the MR (the result file, the `mr:` line, every reviewer's open
+blocker listed). A failing grade reaches the orchestrator as `eval: failed — …` lines after
+the `git:` lines; the stage is dispatched once more with them, and a second failure carries
+on and goes to the MR under **Eval notes**, which never holds the merge. Every round is in
+`state/runs/<iid>/evals.json`, beside `run.json`, and on the dashboard (above). The one retry
+is shared with the retry rules that already exist: a dispatch is retried at most once for
+any reason. See [docs/superpowers/specs/2026-11-20-solo-stage-evals-design.md](docs/superpowers/specs/2026-11-20-solo-stage-evals-design.md).
 
 ## Guardrails
 
