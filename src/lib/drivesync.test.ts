@@ -27,6 +27,7 @@ test('packInputFor reads every Solo artifact the run left and nothing it did not
   writeFileSync(f.ledger, '## 1 · solo-plan · x');
   writeFileSync(join(dir, 'C1-pass.png'), 'png');
   writeFileSync(join(dir, 'notes.txt'), 'not a shot');
+  writeFileSync(join(dir, '._C1-pass.png'), 'a resource fork from a Mac, not a screenshot');
   writeFileSync(join(runDir(iid), 'evals.json'), JSON.stringify({ iid, rounds: [] }));
   const input = packInputFor(journal(iid));
   assert.equal(input.ticketMd, '# ticket');

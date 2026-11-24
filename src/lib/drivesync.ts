@@ -58,10 +58,14 @@ const readJson = <T>(path: string): T | null => {
 
 const SHOT_FILE = /\.(png|jpe?g)$/i;
 
-/** The screenshots in the run's artifacts dir, in name order, each captioned by its case when the name says which. */
+/**
+ * The screenshots in the run's artifacts dir, in name order, each captioned by
+ * its case when the name says which. A dotfile is never a screenshot: a run dir
+ * carried over from a Mac brings `._name.png` resource forks along.
+ */
 function shotsOf(dir: string, cases: CaseRow[] | null): Shot[] {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => SHOT_FILE.test(f)).sort()
+  return readdirSync(dir).filter((f) => SHOT_FILE.test(f) && !f.startsWith('.')).sort()
     .map((file) => ({ file, path: join(dir, file), ...shotCaption(file, cases) }));
 }
 
