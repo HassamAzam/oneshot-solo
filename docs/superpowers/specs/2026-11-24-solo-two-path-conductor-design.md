@@ -269,10 +269,29 @@ The SDK tags an assistant frame's `error` (`SDKAssistantMessageError`). Today on
   must not block the ticket. *(My call.)*
 - The machine-level list applies to **every** frame, agent or orchestrator: it is the same
   account and the same CLI.
-- **Matcher**: machine-level when the tag is in the machine list, **or** the frame's text
-  names the Claude Code version (`/claude[_ ]code[_ ]version|version[_ ]too[_ ]old|upgrade claude code/i`)
-  whatever the tag. The test fixture is the real 11-24 frame if the server log yields it, else
-  the SDK's documented shape.
+- **What the 11-24 frame really was** (the 2.0.77 CLI's session log for #8901, relayed by the
+  hand-off session): an assistant frame with `error: "unknown"` — **not** `invalid_request` —
+  `isApiErrorMessage: true`, `model: "<synthetic>"`, zero usage, and one text block:
+  `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Claude
+  Code 2.0.77 does not support this model; version 2.1.251 or newer is required. …",
+  "details":{"error_code":"claude_code_version_too_old"}},"request_id":"req_…"}`. The 80
+  turns were not retries: after each such frame the SDK's structured-output Stop hook
+  re-prompted ("You MUST call the StructuredOutput tool…"), 79 times, until
+  `error_max_turns`.
+- **Matcher**: an assistant frame is an API error when it carries any `error` tag, or its
+  model is `<synthetic>`, **and** its text begins `API Error: <status> `. The JSON after the
+  status is parsed (best effort) for `error.type` and `details.error_code`. The tag alone
+  decides nothing — `unknown` is what the real one carried. Machine-level when: the tag is
+  in the machine list; or `error_code` is `claude_code_version_too_old`; or the text names
+  the Claude Code version (`/claude code \S+ does not support|version \S+ or newer is required|claude[_ ]code[_ ]version/i`);
+  or `error.type` is `authentication_error`, `permission_error` or `billing_error`.
+  Ticket-level when the status is 400 with `invalid_request_error` and none of those hold.
+  429/`rate_limit_error` keeps today's park; 500/529 (`api_error`, `overloaded_error`) are
+  left to the CLI as today.
+- **Stop before the re-prompt**: `foldFrame` returns `stop` on the first matching frame and
+  the stream is aborted there, so the Stop hook's re-prompt is never answered. The test
+  fixture is the 11-24 frame above, in the SDK stream's shape (`SDKAssistantMessage` with
+  `error`), checked against `sdk.d.ts`.
 - **Safety net**: when two tickets in a row end `blocked` with an API-error stop, the worker
   writes `state/PAUSE` and alerts, as for a machine-level error — so an error the matcher
   misses can block at most two tickets, not the whole queue. *(My call.)*
