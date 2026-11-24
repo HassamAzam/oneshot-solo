@@ -152,6 +152,13 @@ test('pickupLabel is null when unset and the trimmed label when set', async () =
   delete process.env.ONESHOT_PICKUP_LABEL;
 });
 
+test('ONESHOT_ENTRY_LABEL replaces the entry label from project.json for this machine', async () => {
+  const { entryLabel } = await import('./config.js');
+  assert.equal(entryLabel('Loop', ' Oneshot Solo '), 'Oneshot Solo');
+  assert.equal(entryLabel('Loop', ''), 'Loop');
+  assert.equal(entryLabel('Loop', '   '), 'Loop');
+});
+
 test('requiredLabels lists the pickup label when set', async () => {
   const { requiredLabels, projectConfig } = await import('./config.js');
   process.env.ONESHOT_PICKUP_LABEL = 'Oneshot Solo';

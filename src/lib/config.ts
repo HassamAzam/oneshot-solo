@@ -122,6 +122,11 @@ export function agentsConfig(raw: unknown): AgentsConfig {
   };
 }
 
+/** project.json `labels.entry`, unless ONESHOT_ENTRY_LABEL names this machine's own. */
+export function entryLabel(fromFile: string, override: string = envOr('ONESHOT_ENTRY_LABEL')): string {
+  return override.trim() || fromFile;
+}
+
 let projectCache: ProjectConfig | null = null;
 export function projectConfig(): ProjectConfig {
   if (projectCache) return projectCache;
@@ -135,7 +140,7 @@ export function projectConfig(): ProjectConfig {
   const merge = (raw.merge as { mode?: string } | undefined) ?? {};
   const seed = (raw.seed as { links?: string[]; copies?: string[] } | undefined) ?? {};
   projectCache = {
-    labels: { entry: labels.entry!, exit: labels.exit!, inReview: labels.inReview!, blocked: labels.blocked! },
+    labels: { entry: entryLabel(labels.entry!), exit: labels.exit!, inReview: labels.inReview!, blocked: labels.blocked! },
     preserveLabels: (raw.preserveLabels as string[] | undefined) ?? [],
     branches: {
       base: String(branches?.base ?? 'dev'),
@@ -167,6 +172,11 @@ export function requiredLabels(cfg: ProjectConfig = projectConfig()): RequiredLa
 }
 
 /**
+ * ONESHOT_ENTRY_LABEL replaces project.json `labels.entry` for one machine: on
+ * the shared server each harness is picked up by its own name — `Oneshot Solo`
+ * here, `Oneshot` for oneshot — so a bare `Loop` means nothing there, while a
+ * desk keeps the generic label from the file. Read in projectConfig().
+ *
  * ONESHOT_PICKUP_LABEL: a second label a ticket must carry, beside the entry
  * label, for this desk to work it. The opt-in that keeps two conductors on one
  * project off each other's tickets. Null when unset: the entry label alone is

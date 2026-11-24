@@ -35,7 +35,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { RUNS_ARCHIVE, TICK_MS, envOr, runDir } from '../src/lib/config.js';
+import { RUNS_ARCHIVE, TICK_MS, envOr, projectConfig, runDir } from '../src/lib/config.js';
 import { conductorLive, enqueue, queued, startConductor } from '../src/lib/queue.js';
 import { buildReportModel, renderHtml } from '../src/lib/report.js';
 import { allRuns, fmtDuration, fmtTokens, type RunSummary } from '../src/lib/telemetry.js';
@@ -242,7 +242,7 @@ ${waiting.length ? `<div class="queue"><b>queued</b>${conductor.live ? '' : ' â€
 ${list.length ? `<table>
   <tr><th>#</th><th>Title</th><th>Status</th><th>Duration</th><th>Attempts</th><th>Turns</th><th>Handoffs</th><th>Orch. share</th><th>Evals</th><th>Tokens (est.)</th><th>MR</th><th>When</th></tr>
   ${list.map(row).join('')}
-</table>` : '<p class="empty">No runs yet. Type a ticket number above and press Run, or label a ticket <code>Loop</code>.</p>'}`;
+</table>` : '<p class="empty">No runs yet. Type a ticket number above and press Run, or label a ticket <code>${esc(projectConfig().labels.entry)}</code>.</p>'}`;
 }
 
 /**

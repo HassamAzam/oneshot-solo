@@ -28,8 +28,9 @@ the units are only enabled), `--check`.
 
 ## Before you start: the label
 
-Solo works a ticket only when it carries `Loop` **and** `Oneshot Solo` (`ONESHOT_PICKUP_LABEL`);
-oneshot on the same host requires `Loop` and `Oneshot`. Create `Oneshot Solo` on the GitLab
+Solo works a ticket only when it carries `Oneshot Solo` (`ONESHOT_ENTRY_LABEL`, which replaces
+the generic `Loop` on this server); oneshot on the same host is picked up by `Oneshot` the same
+way, and a bare `Loop` is nobody's. Create `Oneshot Solo` on the GitLab
 project once (Labels page, or `POST /projects/:id/labels` with the bot token); doctor fails
 by name until it exists. Never put both opt-in labels on one ticket — if it happens, the
 claim note is the backstop: each conductor posts `Oneshot claimed this ticket — run r-…` and
@@ -174,7 +175,7 @@ sudo systemctl start oneshot-solo-conductor
 
 Never drop `hrdb`, `hrdb_baseline` or any `oneshot_run_*`: those are oneshot's.
 
-**The first live run.** Pick a small ticket, add `Loop` and `Oneshot Solo`, open
+**The first live run.** Pick a small ticket, add `Oneshot Solo`, open
 `http://172.30.1.64:8788/run/<iid>` and read it against the checklist in
 [HANDOFF.md](../HANDOFF.md) §The first live run. On the ticket there must be exactly one
 `Oneshot claimed this ticket — run r-… (server-1-solo)` note (posted about
