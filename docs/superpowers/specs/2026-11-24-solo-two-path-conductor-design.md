@@ -219,8 +219,11 @@ For a `done` outcome (the session finished and an MR exists):
 6. Needs-action alert `handoff`: `!N is open for review` (+ the findings line when any).
 7. **The worktree is freed** (after the app is stopped, §5.6): the branch is on GitLab under
    the MR and no later run reuses it (§5.4), so nothing is lost. The local branch is kept.
-   A worktree with uncommitted or unpushed work is not removed; the log says so, and the
-   next fresh claim's reap (§5.4) tries again. After this the conductor watches nothing on
+   A worktree whose branch has commits not on GitLab (`git rev-list --count HEAD --not
+   --remotes=origin` > 0) is not removed; the log says so, and the next fresh claim's reap
+   (§5.4) tries again. Uncommitted changes are not a reason to keep it: the harness itself
+   rewrites two tracked config files with the leased ports, so every worktree is dirty, and
+   the session commits its work. After this the conductor watches nothing on
    the ticket. (Settled with the operator, relayed 2026-11-24: "merge state is it is for
    human to merge and no intervention from ai is needed anymore".)
 
