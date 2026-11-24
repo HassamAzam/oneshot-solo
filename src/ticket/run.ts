@@ -36,6 +36,7 @@ import { attemptTelemetry, fmtDuration, fmtTokens } from '../lib/telemetry.js';
 import { deleteLocalBranch, detachTrackedClaude, leaseWorktree, reapWorktree, type Lease } from '../lib/worktrees.js';
 import { assertComposed, ensureClaudeDir } from '../lib/claudedir.js';
 import { startRunApp } from '../lib/appserver.js';
+import { syncDrive } from '../lib/drivesync.js';
 import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
 import { appendRound, readEvals } from '../lib/evalsrecord.js';
@@ -509,7 +510,7 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     const ticket = await fetchTicket(iid);
     if (!ticket) {
       await finish(iid, runId, { kind: 'infra', why: 'could not fetch the ticket from GitLab' });
-      return readJournal(iid)?.status ?? 'blocked';
+      return ended(iid);
     }
 
     let lease: Lease;
@@ -517,7 +518,7 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
       lease = await leaseFor(iid, runId, ticket.title, existing, resuming);
     } catch (err) {
       await finish(iid, runId, { kind: 'blocked', why: `worktree: ${oneLine(err)}` });
-      return readJournal(iid)?.status ?? 'blocked';
+      return ended(iid);
     }
 
     const { branch } = lease;
@@ -548,5 +549,17 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     log.error(`#${iid} ${why}`);
     await finish(iid, runId, { kind: 'blocked', why }).catch((e: Error) => log.error(`#${iid} finish failed too`, { error: e.message }));
   }
-  return readJournal(iid)?.status ?? 'blocked';
+  return ended(iid);
+}
+
+/**
+ * The run's status once finish() has spoken — and, for a run that ended, its
+ * Drive folder brought up to date (src/lib/drivesync.ts). Once per run, here,
+ * because Solo has one session per ticket: there is no earlier moment at which
+ * the artifacts are settled. An aborted run is resumable and syncs when it ends.
+ */
+async function ended(iid: number): Promise<RunJournal['status']> {
+  const status = readJournal(iid)?.status ?? 'blocked';
+  if (status === 'done' || status === 'blocked') await syncDrive(iid);
+  return status;
 }

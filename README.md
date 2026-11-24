@@ -45,6 +45,7 @@ around every handoff — conductor code, no model:
   at end   telemetry            time and exact tokens per handoff, read from each agent's transcript
 npm run dashboard                                scripts/serve.ts → src/lib/report.ts
 npm run dashboard-user -- add|remove|list        scripts/dashboard-user.ts (who may sign in off loopback)
+npm run drive:sync -- <iid>                      scripts/drive-sync.ts → src/lib/drivesync.ts (docs/GDRIVE.md)
 npm run status                                   scripts/status.ts → src/lib/telemetry.ts
 ```
 

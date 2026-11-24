@@ -16,6 +16,8 @@
     "test": "tsx --test src/lib/*.test.ts src/ticket/*.test.ts scripts/*.test.ts scripts/dashboard/*.test.ts",
     "dashboard": "tsx scripts/serve.ts",
     "dashboard-user": "tsx scripts/dashboard-user.ts",
+    "drive:sync": "tsx scripts/drive-sync.ts",
+    "drive:login": "tsx scripts/drive-login.ts",
     "status": "tsx scripts/status.ts",
     "report": "tsx scripts/report.ts",
     "reap": "tsx scripts/reap.ts",

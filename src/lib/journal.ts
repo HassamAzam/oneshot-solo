@@ -108,6 +108,15 @@ export interface PhaseRecord {
   handoffs?: HandoffRecord[];
 }
 
+/** What a run's Google Drive folder holds (src/lib/drivesync.ts): the folder, and per file the id and the hash last uploaded. */
+export interface DriveLedger {
+  folderId?: string;
+  folderName?: string;
+  folderUrl?: string;
+  shotsFolderId?: string;
+  files: Record<string, { id: string; hash: string }>;
+}
+
 export interface RunJournal {
   runId: string;
   iid: number;
@@ -135,6 +144,8 @@ export interface RunJournal {
   /** A comeback: how many of the ledger's entries were carried from the earlier run; the rest are this run's. */
   earlierEntries?: number;
   phases: PhaseRecord[];
+  /** The ticket's Drive folder as last synced; absent until the first pass. */
+  drive?: DriveLedger;
 }
 
 function journalPath(iid: number): string {
