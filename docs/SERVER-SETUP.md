@@ -20,7 +20,7 @@ sudo $EDITOR /etc/oneshot-solo/solo.env                        # fill in every R
 sudo /srv/oneshot-solo/scripts/setup-server-solo.sh --check    # what the next run will do
 sudo /srv/oneshot-solo/scripts/setup-server-solo.sh            # installs everything, enables the units
 sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run doctor'   # once, with the probe: 0 failed
-sudo systemctl start oneshot-solo-dashboard oneshot-solo-window.timer && sudo /srv/oneshot-solo/scripts/window.sh apply
+sudo systemctl start oneshot-solo-board oneshot-solo-window.timer && sudo /srv/oneshot-solo/scripts/window.sh apply
 ```
 
 Options: `--env-file <path>` (default `/etc/oneshot-solo/solo.env`), `--start` (otherwise
@@ -50,15 +50,15 @@ a value's line is part of the value.
 | | oneshot | Solo | shared |
 |---|---|---|---|
 | checkout | `/srv/oneshot` (`hassam/server-deploy`) | `/srv/oneshot-solo` (`fable-lead`) | |
-| env | `/etc/oneshot/oneshot.env`, `board.env` | `/etc/oneshot-solo/solo.env` | |
+| env | `/etc/oneshot/oneshot.env`, `board.env` | `/etc/oneshot-solo/solo.env`, `board.env` | |
 | user, Claude login, `~/.pgpass`, git credential helper, Playwright cache | | | `oneshot`, `/home/oneshot` |
 | ERP seed clone | `/srv/erp` | `/srv/erp-solo` | |
 | worktrees | `/srv/erp-wt` | `/srv/erp-solo-wt` | |
 | Postgres | `hrdb`, `hrdb_baseline`, `oneshot_run_<iid>_<id>` per run | `hrdb_solo`, one long-lived clone of `hrdb_baseline` | the server, the `oneshot` role |
 | Redis | 0 (seed), 1–11 (runs), 15 (local tests) | 20 | the server (`databases 32`) |
 | app ports | 8100–8103 / 9100–9103, 8010–8012 / 9010–9012, 8030 / 9030 | 8200 / 9200 | |
-| dashboard | `oneshot-dashboard` :8787, top bar *Score* | `oneshot-solo-dashboard` :8788 (same sign-in as oneshot's: `/login` with an account from `state/dashboard-users.json`; the token still works as Basic auth), top bar `Jam · non-deterministic · one orchestrator · <host>:8788` | |
-| board | `oneshot-board` :3100, `oneshot-board-collector` | none; Solo's dashboard is its board (3101 and `oneshot_board_solo` reserved) | |
+| operator UI | `oneshot-board` :3100 (+ `oneshot-board-collector`) | `oneshot-solo-board` :3101: the same board app with `BOARD_FLAVOR=solo`, database `oneshot_board_solo`, top bar `Jam · non-deterministic · one orchestrator · <host>:3101` | the checkout `/srv/oneshot-board` (built by oneshot's setup) and the sign-in (`/login`; board accounts, or the accounts of each harness's `state/dashboard-users.json`) |
+| retired dashboards | `oneshot-dashboard` :8787 — removed, nothing listens | `oneshot-solo-dashboard` :8788 — removed, nothing listens | |
 | units | `oneshot-conductor`, `oneshot-window.timer` | `oneshot-solo-conductor`, `oneshot-solo-window.timer` | the 01:00 reboot and the `01:10-00:50` window |
 | quota park | `/srv/oneshot/state/PAUSE-QUOTA` | `/srv/oneshot-solo/state/PAUSE-QUOTA`, and it reads oneshot's (`ONESHOT_PEER_STATE_DIRS`) | the subscription's limit |
 
@@ -93,10 +93,19 @@ port, Redis index, path or database name that is oneshot's.
     `hrdb/local_settings.py` with `hrdb_solo` and Redis 20, `migrate --check` (the template
     is already migrated), `collectstatic`, the test user. Each step prints `ok`, `did` or
     `FAIL` with a fix line.
-11. **systemd.** Installs and enables `oneshot-solo-conductor`, `oneshot-solo-dashboard`,
+11. **Solo board.** Needs oneshot's built board checkout (`/srv/oneshot-board`, `ONESHOT_BOARD=1`
+    in oneshot's env). Creates `BOARD_DB_NAME` (`oneshot_board_solo`) owned by `DB_USER`, writes
+    `/etc/oneshot-solo/board.env` (mode 600: `DATABASE_URL`, `SESSION_SECRET` from
+    `BOARD_SESSION_SECRET`, `PORT` from `BOARD_PORT` 3101, `BOARD_FLAVOR=solo`,
+    `BOARD_HARNESS_HOME=/srv/oneshot-solo`, `BOARD_HARNESS_ENV_FILE`, `BOARD_DASHBOARD_USERS`,
+    `BOARD_API_TOKEN` = `ONESHOT_DASHBOARD_TOKEN`), and applies the board's schema.
+12. **systemd.** Installs and enables `oneshot-solo-conductor`, `oneshot-solo-board`,
     `oneshot-solo-window.timer`; `--start` restarts them (the conductor only inside the
-    window).
-12. **Doctor** without the probe: must print `0 failed`.
+    window). It disables and deletes the retired `oneshot-solo-dashboard.service` (:8788).
+    **While the host CPU cannot run Fable, the conductor and timer stay disabled by hand**
+    (`sudo systemctl disable --now oneshot-solo-conductor oneshot-solo-window.timer` after any run
+    of the script without `--check`).
+13. **Doctor** without the probe: must print `0 failed`.
 
 Run the probe once by hand afterwards (it spends a few subscription turns):
 `sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run doctor'`. The *Orchestrator*
@@ -116,12 +125,12 @@ Same value as oneshot's, applied to Solo's own unit: `ONESHOT_WINDOW=01:10-00:50
 `solo.env`, `oneshot-solo-window.timer` every ten minutes and two minutes after boot,
 `scripts/window.sh apply`. The stop is `SIGTERM`: the conductor stops claiming, withdraws
 the session (it ends `aborted`, resumable) and winds up; the run resumes from its journal
-on the next scan. The dashboard is not windowed.
+on the next scan. The board is not windowed.
 
 ## Memory and disk
 
 Solo adds one Django + webpack app (about 1.5–2 GB while it builds), the conductor and the
-dashboard. On the 15 GB host, check `free -m` while oneshot has three runs live; if
+board (one more `next start`, about 150 MB). On the 15 GB host, check `free -m` while oneshot has three runs live; if
 available memory is under 3 GB, lower `ONESHOT_CONCURRENCY` to 2 in `/etc/oneshot/oneshot.env`
 and restart `oneshot-conductor` when nothing is mid-phase. Disk: `hrdb_solo` is one
 baseline (about 1.1 GB) plus the seed clone with its venv and `node_modules`; worktrees
@@ -130,19 +139,30 @@ link those and are small.
 ## Day two
 
 ```sh
-sudo systemctl status oneshot-solo-conductor oneshot-solo-dashboard oneshot-solo-window.timer
+sudo systemctl status oneshot-solo-board oneshot-solo-conductor oneshot-solo-window.timer
+journalctl -u oneshot-solo-board -f                 # the board, and its feed's failures
 journalctl -u oneshot-solo-conductor -f
 sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run status'
+sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent board:feed -- runs'   # what the board's index draws
 sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run reap'          # worktrees whose MR merged
 sudo /srv/oneshot-solo/scripts/setup-server-solo.sh --check
-curl -u anyone:$ONESHOT_DASHBOARD_TOKEN http://172.30.1.64:8788/
+curl -u anyone:$ONESHOT_DASHBOARD_TOKEN http://172.30.1.64:3101/api/state
 ```
 
-**Dashboard accounts.** People sign in at `http://172.30.1.64:8788/login`; a script presents
-the token as the Basic-auth password or once as `?token=`. Accounts are scrypt hashes in
-`/srv/oneshot-solo/state/dashboard-users.json` (mode 0600), the same file format as oneshot's,
-so the two dashboards can share one set of accounts: copy oneshot's file across as root,
-`install -m 0600 -o oneshot -g oneshot /srv/oneshot/state/dashboard-users.json /srv/oneshot-solo/state/dashboard-users.json`,
+**The Solo board** (`http://172.30.1.64:3101`) is Solo's one operator UI. Its home is the runs index
+(live first: duration, attempts, turns, handoffs, orchestrator share, evals, tokens, MR), with the
+Run box that queues a ticket (`state/queue/`), the queue, and the conductor's state with a *Start
+it* button. A run's page is `/run/<iid>` (Solo's report, from `src/lib/report.ts`; `?archived=<iid>-<runId>`
+for an archived run), and its files are under `/artifacts/<iid>/<file>`. Everything is read and
+done by `scripts/board-feed.ts` in this checkout; the board computes none of it. When the board
+code changes, oneshot's setup rebuilds `/srv/oneshot-board`; restart this unit too:
+`sudo systemctl restart oneshot-solo-board`.
+
+**Accounts.** People sign in at `http://172.30.1.64:3101/login` with a board account (the Access
+page; `cd /srv/oneshot-board/web && set -a && . /etc/oneshot-solo/board.env && npm run user:add -- <name>`
+as `oneshot`) or an account of `/srv/oneshot-solo/state/dashboard-users.json` (mode 0600, the
+same file format as oneshot's, so copy oneshot's across as root to share one set:
+`install -m 0600 -o oneshot -g oneshot /srv/oneshot/state/dashboard-users.json /srv/oneshot-solo/state/dashboard-users.json`),
 or manage Solo's own:
 
 ```sh
@@ -151,9 +171,11 @@ sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent dashboard-u
 sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent dashboard-user -- list'
 ```
 
-The server re-reads the file when it changes, so no restart. Sessions last 12 hours, are
-signed with `ONESHOT_DASHBOARD_TOKEN` (so rotating the token signs everyone out), and an
-address is locked out for 15 minutes after five failed sign-ins.
+The board re-reads the file when it changes, so no restart; a file account gets the role
+`BOARD_DASHBOARD_USERS_ROLE` (default `admin`). Sessions last 12 hours and are signed with
+`BOARD_SESSION_SECRET` (rotating it signs everyone out); the Solo board's cookie has its own name,
+so one browser stays signed in to both boards. Five failed sign-ins lock an account for 15
+minutes. Scripts present `ONESHOT_DASHBOARD_TOKEN` as the Basic-auth password.
 
 **Slack and Drive.** Solo has oneshot's operator side effects, read from the same variable
 names in `/etc/oneshot-solo/solo.env`: `ONESHOT_ACTION_CHANNEL` (+ `SLACK_BOT_TOKEN`) hears
@@ -176,7 +198,7 @@ sudo systemctl start oneshot-solo-conductor
 Never drop `hrdb`, `hrdb_baseline` or any `oneshot_run_*`: those are oneshot's.
 
 **The first live run.** Pick a small ticket, add `Oneshot Solo`, open
-`http://172.30.1.64:8788/run/<iid>` and read it against the checklist in
+`http://172.30.1.64:3101/run/<iid>` and read it against the checklist in
 [HANDOFF.md](../HANDOFF.md) §The first live run. On the ticket there must be exactly one
 `Oneshot claimed this ticket — run r-… (server-1-solo)` note (posted about
 `ONESHOT_CLAIM_SETTLE_MS`, 15 s, before the run starts), and oneshot's
@@ -185,7 +207,7 @@ Never drop `hrdb`, `hrdb_baseline` or any `oneshot_run_*`: those are oneshot's.
 ## Rollback: stop Solo without touching oneshot
 
 ```sh
-sudo systemctl disable --now oneshot-solo-conductor oneshot-solo-dashboard oneshot-solo-window.timer oneshot-solo-window.service
+sudo systemctl disable --now oneshot-solo-conductor oneshot-solo-board oneshot-solo-window.timer oneshot-solo-window.service
 ```
 
 That is the whole operational rollback: no oneshot unit, env file, database, worktree or
@@ -205,6 +227,7 @@ To remove Solo entirely, in this order:
 
 ```sh
 sudo -u postgres psql -c 'DROP DATABASE hrdb_solo'          # never hrdb, hrdb_baseline or oneshot_run_*
+sudo -u postgres psql -c 'DROP DATABASE oneshot_board_solo'  # the Solo board's accounts; never oneshot_board
 redis-cli -n 20 flushdb
 sudo rm -rf /srv/erp-solo-wt /srv/erp-solo /srv/oneshot-solo /etc/oneshot-solo /etc/systemd/system/oneshot-solo-*
 sudo systemctl daemon-reload

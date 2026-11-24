@@ -1,0 +1,28 @@
+# Oneshot Solo board — Solo's one operator UI, installed by scripts/setup-server-solo.sh.
+# The oneshot-board app (oneshot's checkout /srv/oneshot-board, built by oneshot's setup) run a
+# second time with BOARD_FLAVOR=solo: the runs index, each run's page, the Run box and the
+# conductor button, read and done through /srv/oneshot-solo/scripts/board-feed.ts. Binds
+# 0.0.0.0:${PORT} (BOARD_PORT, 3101); accounts are its own database plus Solo's
+# state/dashboard-users.json. /etc/oneshot-solo/board.env is written by the setup script.
+# Logs: journalctl -u oneshot-solo-board -f
+[Unit]
+Description=Oneshot Solo board (web)
+Documentation=file:///srv/oneshot-solo/docs/SERVER-SETUP.md
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=oneshot
+Group=oneshot
+WorkingDirectory=/srv/oneshot-board/web
+EnvironmentFile=/etc/oneshot-solo/board.env
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+Environment=HOME=/home/oneshot
+ExecStart=/usr/bin/node /srv/oneshot-board/web/node_modules/next/dist/bin/next start --hostname 0.0.0.0 --port ${PORT}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

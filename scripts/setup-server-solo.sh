@@ -113,7 +113,7 @@ else
   [ "$perms" = 600 ] || [ "$perms" = 400 ] || warn "$ENV_FILE is mode $perms — it holds secrets; chmod 600"
   missing=()
   for k in GITLAB_REPO_URL ONESHOT_PICKUP_LABEL WORK_REPO ONESHOT_SEED_FROM WT_ROOT CONTEXT_REPO DB_NAME DB_USER DB_PASSWORD \
-           REDIS_URL ONESHOT_PORT ONESHOT_TEST_LOGIN ONESHOT_DASHBOARD_HOST ONESHOT_DASHBOARD_PORT ONESHOT_DASHBOARD_TOKEN \
+           REDIS_URL ONESHOT_PORT ONESHOT_TEST_LOGIN ONESHOT_DASHBOARD_TOKEN BOARD_SESSION_SECRET \
            ONESHOT_SUPERPOWERS_PATH; do
     is_placeholder "${CFG[$k]:-}" && missing+=("$k")
   done
@@ -137,11 +137,14 @@ DB_USER="$(cfg DB_USER oneshot)"
 DB_PASSWORD="$(cfg DB_PASSWORD)"
 REDIS_URL="$(cfg REDIS_URL redis://127.0.0.1:6379/20)"
 APP_PORT="$(cfg ONESHOT_PORT 8200)"
-DASH_PORT="$(cfg ONESHOT_DASHBOARD_PORT 8788)"
+BOARD_PORT="$(cfg BOARD_PORT 3101)"
+BOARD_DB="$(cfg BOARD_DB_NAME oneshot_board_solo)"
+BOARD_DIR="$(cfg BOARD_DIR /srv/oneshot-board)"
+BOARD_ENV="$(dirname "$ENV_FILE")/board.env"
 REPO_URL="$(cfg GITLAB_REPO_URL)"
 SP_PATH="$(cfg ONESHOT_SUPERPOWERS_PATH /srv/superpowers)"
 BASELINE="$(one ONESHOT_DB_BASELINE "$(one DB_NAME hrdb)_baseline")"
-for ident in "$DB_NAME" "$DB_USER"; do
+for ident in "$DB_NAME" "$DB_USER" "$BOARD_DB"; do
   [[ "$ident" =~ ^[a-z_][a-z0-9_]*$ ]] || die "DB_NAME/DB_USER '$ident' is not a plain lower-case identifier" "use letters, digits and _"
 done
 for p in "$WORK_REPO" "$SEED" "$WT_ROOT" "$SP_PATH" "$(cfg CONTEXT_REPO "$WORK_REPO")"; do
@@ -189,18 +192,17 @@ take "PORT_POOL" "$(one PORT_POOL 8000-8002)"
 take "ONESHOT_APP_PORTS" "$(one ONESHOT_APP_PORTS)"
 take "ONESHOT_LOCAL_TESTS_PORT" "$(one ONESHOT_LOCAL_TESTS_PORT)"
 TAKEN["$(one ONESHOT_LOCAL_TESTS_FE_PORT 0)"]="ONESHOT_LOCAL_TESTS_FE_PORT"
-TAKEN["$(one ONESHOT_DASHBOARD_PORT 8787)"]="oneshot dashboard"
 TAKEN["$(one BOARD_PORT 3100)"]="oneshot board"
 collide=0
-for pair in "ONESHOT_PORT=$APP_PORT" "ONESHOT_PORT+1000=$((APP_PORT + 1000))" "ONESHOT_DASHBOARD_PORT=$DASH_PORT"; do
+for pair in "ONESHOT_PORT=$APP_PORT" "ONESHOT_PORT+1000=$((APP_PORT + 1000))" "BOARD_PORT=$BOARD_PORT"; do
   name="${pair%%=*}"; port="${pair#*=}"
   if [ -n "${TAKEN[$port]:-}" ]; then need "Solo $name=$port collides with oneshot's ${TAKEN[$port]}" "pick another port in $ENV_FILE"; collide=1; fi
 done
-[ "$collide" = 0 ] && ok "ports $APP_PORT/$((APP_PORT + 1000)) (app) and $DASH_PORT (dashboard) are not oneshot's"
+[ "$collide" = 0 ] && ok "ports $APP_PORT/$((APP_PORT + 1000)) (app) and $BOARD_PORT (board) are not oneshot's"
 if have ss; then
-  for port in "$APP_PORT" "$((APP_PORT + 1000))" "$DASH_PORT"; do
+  for port in "$APP_PORT" "$((APP_PORT + 1000))" "$BOARD_PORT"; do
     if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port$"; then
-      if systemctl is-active --quiet oneshot-solo-conductor oneshot-solo-dashboard 2>/dev/null; then ok "port $port is in use by a Solo unit"
+      if systemctl is-active --quiet oneshot-solo-conductor oneshot-solo-board 2>/dev/null; then ok "port $port is in use by a Solo unit"
       else warn "port $port is already listening — something else holds it"; fi
     fi
   done
@@ -340,15 +342,69 @@ if [ -f "$ONESHOT_DIR/scripts/provision-seed.cjs" ] && have node && [ -r "$ENV_F
   fi
 fi
 
+# ------------------------------------------------------------------- board
+
+# Solo's operator UI: the oneshot-board app (oneshot's checkout, built by oneshot's setup) run a
+# second time with BOARD_FLAVOR=solo on BOARD_PORT. It reads Solo's runs, report pages and queue
+# through scripts/board-feed.ts here, keeps its accounts in its own database BOARD_DB_NAME, and
+# also signs in the accounts of Solo's state/dashboard-users.json.
+step "Solo board ($BOARD_DIR as BOARD_FLAVOR=solo on :$BOARD_PORT, database $BOARD_DB)"
+if [ ! -f "$BOARD_DIR/web/.next/BUILD_ID" ] || [ ! -d "$BOARD_DIR/web/node_modules/pg" ]; then
+  need "$BOARD_DIR is not a built oneshot-board checkout" "set ONESHOT_BOARD=1 in $ONESHOT_ENV and run $ONESHOT_DIR/scripts/setup-server.sh"
+else
+  ok "$BOARD_DIR built"
+  if [ "$CHECK" = 1 ] && [ "$(id -u)" != 0 ]; then warn "not root: board database not inspected"
+  elif [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = '$BOARD_DB'")" = 1 ]; then ok "database $BOARD_DB"
+  elif [ "$CHECK" = 1 ]; then due "database $BOARD_DB missing"
+  else pg -c "CREATE DATABASE $BOARD_DB OWNER $DB_USER" >/dev/null && did "created database $BOARD_DB (empty: accounts and roles)"
+  fi
+  if have node; then
+    urlenc() { node -p 'encodeURIComponent(process.argv[1]).replace(/[!\x27()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())' "$1"; }
+    db_url="postgresql://$(urlenc "$DB_USER"):$(urlenc "$DB_PASSWORD")@127.0.0.1:$(cfg DB_PORT 5432)/$BOARD_DB"
+    tmp_env="$(mktemp)"
+    cat > "$tmp_env" <<ENV
+# Written by scripts/setup-server-solo.sh from $ENV_FILE — edit that file and re-run, not this one.
+DATABASE_URL="$db_url"
+SESSION_SECRET=$(cfg BOARD_SESSION_SECRET)
+RETENTION_DAYS=0
+PORT=$BOARD_PORT
+BOARD_FLAVOR=solo
+BOARD_HARNESS_HOME=$SOLO_DIR
+BOARD_HARNESS_ENV_FILE=$ENV_FILE
+BOARD_DASHBOARD_USERS=$SOLO_DIR/state/dashboard-users.json
+BOARD_API_TOKEN=$(cfg ONESHOT_DASHBOARD_TOKEN)
+ENV
+    if [ -f "$BOARD_ENV" ] && cmp -s "$tmp_env" "$BOARD_ENV"; then ok "$BOARD_ENV current"
+    elif [ "$CHECK" = 1 ]; then due "$BOARD_ENV missing or out of date"
+    else install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$tmp_env" "$BOARD_ENV"; did "wrote $BOARD_ENV (mode 600)"
+    fi
+    rm -f "$tmp_env"
+    if [ "$CHECK" = 0 ]; then
+      (cd "$BOARD_DIR/web" && runuser -u "$SVC_USER" -- env HOME="$SVC_HOME" PATH="$PATH" DATABASE_URL="$db_url" USE_ENV_LOCAL=0 node scripts/db-migrate.mjs >/dev/null) \
+        && ok "board schema applied to $BOARD_DB" || need "applying the board schema to $BOARD_DB failed" "cd $BOARD_DIR/web && sudo -u $SVC_USER env DATABASE_URL=… npm run db:migrate"
+    fi
+  else need "node missing — $BOARD_ENV not written" "$FIX_ONESHOT"
+  fi
+fi
+
 # ----------------------------------------------------------------- systemd
 
 step "systemd units"
-UNITS=(oneshot-solo-conductor.service oneshot-solo-dashboard.service oneshot-solo-window.service oneshot-solo-window.timer)
-ENABLE=(oneshot-solo-conductor.service oneshot-solo-dashboard.service oneshot-solo-window.timer)
+UNITS=(oneshot-solo-conductor.service oneshot-solo-board.service oneshot-solo-window.service oneshot-solo-window.timer)
+ENABLE=(oneshot-solo-conductor.service oneshot-solo-board.service oneshot-solo-window.timer)
 if ! have systemctl || [ ! -d /run/systemd/system ]; then
   warn "systemd is not running here — units not installed"
 else
   changed=0
+  # The dashboard (:8788) is retired: the Solo board on BOARD_PORT serves every page it had.
+  if [ -f /etc/systemd/system/oneshot-solo-dashboard.service ]; then
+    if [ "$CHECK" = 1 ]; then due "retired oneshot-solo-dashboard.service still installed"
+    else
+      systemctl disable --now oneshot-solo-dashboard.service >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/oneshot-solo-dashboard.service; changed=1
+      did "removed the retired oneshot-solo-dashboard.service (the Solo board on :$BOARD_PORT replaces it)"
+    fi
+  fi
   for u in "${UNITS[@]}"; do
     src="$SOLO_DIR/deploy/systemd/$u"; dst="/etc/systemd/system/$u"
     [ -f "$src" ] || src="$SELF_ROOT/deploy/systemd/$u"
