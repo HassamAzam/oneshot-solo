@@ -19,6 +19,7 @@ function deps(over: Partial<Record<string, unknown>> = {}) {
     mergeMode: () => 'auto' as const,
     reapPortServer: () => 0,
     updateMergeRequest: async () => ({ ok: true, kind: 'ok', status: 200, data: null }),
+    notifyNeedsAction: async (run: { iid: number }, status: string, reason: string) => { calls.push(['alert', `${status} #${run.iid}: ${reason}`]); },
     ...over,
   } };
 }
@@ -198,4 +199,20 @@ test('the done note carries the eval notes as their own bullets', async () => {
   const note = String(calls.find(([k]) => k === 'note')![1]);
   assert.match(note, /Eval notes:\n- verify: C3 has a verdict and no note/);
   assert.ok(calls.some(([k]) => k === 'merge'), 'and the merge still happens');
+});
+
+test('a blocked run tells the needs-action channel after the note; a merged run tells nobody; an unmerged hand-over asks for a review', async () => {
+  fresh(31); const blocked = deps();
+  await finish(31, 'r-1', { kind: 'blocked', why: 'worktree: git fetch failed' }, blocked.d as never);
+  const order = blocked.calls.map(([k]) => k);
+  assert.ok(order.indexOf('note') < order.indexOf('alert'), 'the ticket note goes first');
+  assert.deepEqual(blocked.calls.find(([k]) => k === 'alert')![1], 'blocked #31: worktree: git fetch failed');
+
+  fresh(32); const merged = deps();
+  await finish(32, 'r-1', { kind: 'done', mr, result: ok, problems: [] }, merged.d as never);
+  assert.ok(!merged.calls.some(([k]) => k === 'alert'));
+
+  fresh(33); const review = deps({ mergeMode: () => 'manual' });
+  await finish(33, 'r-1', { kind: 'done', mr, result: ok, problems: [] }, review.d as never);
+  assert.match(String(review.calls.find(([k]) => k === 'alert')![1]), /^handoff #33: !9 not merged: merge\.mode is manual/);
 });

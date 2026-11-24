@@ -31,6 +31,7 @@ import { isReachable, netState, nextProbeDelayMs, probe } from './lib/reachabili
 import { quotaParked } from './lib/quota.js';
 import { log } from './lib/log.js';
 import { queued, takeQueued } from './lib/queue.js';
+import { checkDiskAlert } from './lib/diskalert.js';
 import { describe, scan } from './ticket/scan.js';
 import { runTicket } from './ticket/run.js';
 
@@ -152,6 +153,7 @@ async function banner(): Promise<void> {
 }
 
 async function tick(): Promise<void> {
+  await checkDiskAlert();
   const net = await probe();
   const idc = await recheckIdentity(net.state === 'ok');
   if (idc?.username) log.info(describeIdentity(idc));

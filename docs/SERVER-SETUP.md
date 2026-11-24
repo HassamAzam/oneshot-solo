@@ -154,6 +154,14 @@ The server re-reads the file when it changes, so no restart. Sessions last 12 ho
 signed with `ONESHOT_DASHBOARD_TOKEN` (so rotating the token signs everyone out), and an
 address is locked out for 15 minutes after five failed sign-ins.
 
+**Slack and Drive.** Solo has oneshot's operator side effects, read from the same variable
+names in `/etc/oneshot-solo/solo.env`: `ONESHOT_ACTION_CHANNEL` (+ `SLACK_BOT_TOKEN`) hears
+when a run blocks or hands an MR over unmerged, and when the disk crosses 80 %/90 % (Solo's
+alert opens "Solo server disk"; oneshot's "Oneshot server disk"); `ONESHOT_GDRIVE_ROOT` and
+`ONESHOT_GDRIVE_CREDENTIALS` give each ticket a Drive folder ([GDRIVE.md](GDRIVE.md)) — point
+at oneshot's credential file, never copy it. `npm run doctor` has a "Slack and Drive" section
+saying which is on.
+
 **Refreshing `hrdb_solo`.** It is one long-lived database: every verify writes into it and it
 drifts from the baseline. When test data starts colliding across tickets, while no Solo run
 is live:

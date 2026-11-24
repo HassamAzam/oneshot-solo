@@ -510,6 +510,28 @@ export async function editIssueLabels(
   return call<Issue>('PUT', `/projects/${projectId()}/issues/${iid}`, body);
 }
 
+/**
+ * Every username with access to the project, direct or inherited, cached once
+ * per process: membership changes far more slowly than a conductor restarts.
+ * Empty when GitLab could not be read, and that answer is not kept.
+ */
+let memberNames: string[] | null = null;
+
+export async function projectMemberUsernames(): Promise<string[]> {
+  if (memberNames) return memberNames;
+  const names: string[] = [];
+  for (let page = 1; ; page += 1) {
+    const res = await call<Array<{ username: string }>>(
+      'GET', `/projects/${projectId()}/members/all?per_page=100&page=${page}`,
+    );
+    if (!res.ok || !res.data) return [];
+    names.push(...res.data.map((m) => m.username));
+    if (res.data.length < 100) break;
+  }
+  memberNames = names;
+  return names;
+}
+
 export interface Label { name: string }
 
 /**

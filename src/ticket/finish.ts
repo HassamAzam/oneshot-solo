@@ -19,6 +19,7 @@
  * (the MR, whether it merged, why it blocked) is recorded first, so the
  * dashboard and the next claim see it even when a later call throws.
  */
+import { notifyNeedsAction } from '../lib/actionalert.js';
 import { addIssueNote, editIssueLabels, updateMergeRequest, type GitlabResult, type MergeRequest } from '../lib/gitlab.js';
 import { DRY_RUN, mergeMode as mergeModeFn, projectConfig } from '../lib/config.js';
 import { mdText } from '../lib/gitlabmd.js';
@@ -36,9 +37,11 @@ export interface FinishDeps {
   mergeMode: typeof mergeModeFn;
   reapPortServer: typeof reapPortServer;
   updateMergeRequest: typeof updateMergeRequest;
+  /** The needs-action channel (src/lib/actionalert.ts): told after the note, never before the journal's facts. */
+  notifyNeedsAction: typeof notifyNeedsAction;
 }
 
-const REAL: FinishDeps = { editIssueLabels, addIssueNote, mergeNow, mergeMode: mergeModeFn, reapPortServer, updateMergeRequest };
+const REAL: FinishDeps = { editIssueLabels, addIssueNote, mergeNow, mergeMode: mergeModeFn, reapPortServer, updateMergeRequest, notifyNeedsAction };
 
 /** The problem outcome.ts mrPostCheck reports for a Draft MR — the one problem finish can fix itself. */
 const DRAFT_PROBLEM = 'MR is still marked Draft';
@@ -122,6 +125,7 @@ export async function finish(iid: number, runId: string, outcome: Outcome, deps:
       `Oneshot stopped: **${mdText(outcome.why)}**\n\n${detail}\n\n<!-- oneshot:stop:${runId} -->`));
     updateJournal(iid, { status: 'blocked', stoppedAt: Date.now() });
     log.error(`■ #${iid} BLOCKED${outcome.kind === 'infra' ? ' (infra)' : ''} — ${outcome.why}`);
+    await deps.notifyNeedsAction({ iid, title: j?.title ?? '', url: j?.url ?? '', runId }, 'blocked', outcome.why);
     return;
   }
 
@@ -159,5 +163,8 @@ export async function finish(iid: number, runId: string, outcome: Outcome, deps:
   warnIfFailed(`#${iid} note`, await deps.addIssueNote(iid, body));
   updateJournal(iid, { status: 'done', stoppedAt: Date.now() });
   if (merged) log.ok(`■ #${iid} merged — !${mr.iid}`);
-  else log.warn(`■ #${iid} in review — !${mr.iid} (${why})`);
+  else {
+    log.warn(`■ #${iid} in review — !${mr.iid} (${why})`);
+    await deps.notifyNeedsAction({ iid, title: j?.title ?? '', url: j?.url ?? '', runId }, 'handoff', `!${mr.iid} not merged: ${why}`);
+  }
 }

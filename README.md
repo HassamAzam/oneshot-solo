@@ -46,6 +46,7 @@ around every handoff — conductor code, no model:
 npm run dashboard                                scripts/serve.ts → src/lib/report.ts
 npm run dashboard-user -- add|remove|list        scripts/dashboard-user.ts (who may sign in off loopback)
 npm run drive:sync -- <iid>                      scripts/drive-sync.ts → src/lib/drivesync.ts (docs/GDRIVE.md)
+(Slack needs-action and disk alerts)            src/lib/actionalert.ts, src/lib/diskalert.ts — ONESHOT_ACTION_CHANNEL + SLACK_BOT_TOKEN
 npm run status                                   scripts/status.ts → src/lib/telemetry.ts
 ```
 

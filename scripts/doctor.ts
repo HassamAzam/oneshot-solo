@@ -34,6 +34,8 @@ import {
 } from '../src/lib/repocheck.js';
 import { checkIdentity, claudeAccountEmail } from '../src/lib/identity.js';
 import { envDrift } from '../src/lib/envdrift.js';
+import { driveConfig } from '../src/lib/drivesync.js';
+import { slackTokenSet, verifyAuth } from '../src/lib/slack.js';
 import { resolveToken, setupHint } from '../src/lib/token.js';
 import { packManifest } from '../src/ticket/hooks.js';
 import { agentFileFault, ensureClaudeDir } from '../src/lib/claudedir.js';
@@ -710,6 +712,29 @@ async function main(): Promise<void> {
     } else {
       fail('GitLab error', `${p.kind} HTTP ${p.status}`);
     }
+  }
+
+  // --------------------------------------------------------- side effects
+  section('Slack and Drive');
+  // Both are off by default and never hold a run; doctor says which is on, so a
+  // silent channel is a choice and not a surprise.
+  const actionChannel = envOr('ONESHOT_ACTION_CHANNEL').trim();
+  if (!slackTokenSet()) warn('SLACK_BOT_TOKEN unset', 'needs-action and disk alerts stay on the console');
+  else {
+    const who = await verifyAuth();
+    if (who.ok) pass('Slack token accepted', `${who.user ?? '?'} in ${who.team ?? '?'}`);
+    else fail('Slack refused the token', 'auth.test failed — see the warning above');
+  }
+  if (!actionChannel) warn('ONESHOT_ACTION_CHANNEL unset', 'no needs-action channel: a blocked run or a handed-over MR tells nobody on Slack');
+  else pass('needs-action channel', `${actionChannel}${slackTokenSet() ? '' : ' (silent until SLACK_BOT_TOKEN is set)'}`);
+  if (existsSync(join(ROOT, 'config', 'qa-testers.json'))) pass('config/qa-testers.json', 'QA first names pinned to GitLab usernames');
+  const drive = driveConfig();
+  if (!drive) warn('Google Drive off', 'set ONESHOT_GDRIVE_ROOT and ONESHOT_GDRIVE_CREDENTIALS (docs/GDRIVE.md) for a folder per ticket');
+  else {
+    let readable = false;
+    try { accessSync(drive.credentials, constants.R_OK); readable = statSync(drive.credentials).isFile(); } catch { readable = false; }
+    if (readable) pass('Google Drive on', `root ${drive.root}, credential ${drive.credentials}`);
+    else fail('ONESHOT_GDRIVE_CREDENTIALS is not a readable file', `${drive.credentials} — every drive sync will be skipped`);
   }
 
   // ---------------------------------------------------------------- hooks
