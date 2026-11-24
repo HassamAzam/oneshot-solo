@@ -78,14 +78,33 @@ test('refusalForBinding: a non-loopback host with no token is refused by name; l
   assert.equal(refusalForBinding('0.0.0.0', 'secret'), null);
 });
 
-test('authorised: no token means open; with a token only Basic auth carrying it passes', async () => {
-  const { authorised } = await import('./serve.js');
+test('the door: no token means open; with one, the token as Basic auth or a signed session passes, a browser is sent to /login and the API gets 401', async () => {
+  const { authorise, sessionCookie } = await import('./dashboard/auth.js');
+  const { hashPassword } = await import('./dashboard/users.js');
+  const users = { hassam: { hash: hashPassword('correct horse battery'), createdAt: 0 } };
   const basic = (pw: string): string => `Basic ${Buffer.from(`anyone:${pw}`).toString('base64')}`;
-  assert.equal(authorised({ headers: {} } as never, ''), true);
-  assert.equal(authorised({ headers: { authorization: basic('secret') } } as never, 'secret'), true);
-  assert.equal(authorised({ headers: { authorization: basic('wrong') } } as never, 'secret'), false);
-  assert.equal(authorised({ headers: {} } as never, 'secret'), false);
-  assert.equal(authorised({ headers: { authorization: 'Bearer secret' } } as never, 'secret'), false);
+  const res = (): { code: number; headers: Record<string, string>; writeHead(c: number, h?: Record<string, string>): void; end(): void } => ({
+    code: 0, headers: {}, writeHead(c, h = {}) { this.code = c; this.headers = h; }, end() { /* nothing to flush */ },
+  });
+  const go = (headers: Record<string, string>, token: string, path = '/api/x'): ReturnType<typeof res> & { ok: boolean } => {
+    const r = res();
+    const ok = authorise({ headers } as never, r as never, new URL(`http://localhost:8788${path}`), token, users);
+    return Object.assign(r, { ok });
+  };
+  assert.equal(go({}, '').ok, true);
+  assert.equal(go({ authorization: basic('secret') }, 'secret').ok, true);
+  assert.equal(go({ authorization: basic('wrong') }, 'secret').ok, false);
+  assert.equal(go({ authorization: 'Bearer secret' }, 'secret').ok, false);
+  const api = go({}, 'secret');
+  assert.equal(api.ok, false);
+  assert.equal(api.code, 401);
+  assert.match(api.headers['www-authenticate'] ?? '', /oneshot-solo/);
+  const browser = go({ accept: 'text/html' }, 'secret', '/run/5');
+  assert.equal(browser.code, 303);
+  assert.equal(browser.headers.location, '/login?next=%2Frun%2F5');
+  const cookie = sessionCookie('hassam', 'secret').split(';')[0]!;
+  assert.equal(go({ cookie, accept: 'text/html' }, 'secret', '/').ok, true);
+  assert.equal(go({ cookie, accept: 'text/html' }, 'another-token', '/').ok, false, 'a session signed with another token is nobody');
 });
 
 test('sameOrigin off loopback: the page must come from the host the browser addressed, read from the request', async () => {

@@ -56,7 +56,7 @@ a value's line is part of the value.
 | Postgres | `hrdb`, `hrdb_baseline`, `oneshot_run_<iid>_<id>` per run | `hrdb_solo`, one long-lived clone of `hrdb_baseline` | the server, the `oneshot` role |
 | Redis | 0 (seed), 1–11 (runs), 15 (local tests) | 20 | the server (`databases 32`) |
 | app ports | 8100–8103 / 9100–9103, 8010–8012 / 9010–9012, 8030 / 9030 | 8200 / 9200 | |
-| dashboard | `oneshot-dashboard` :8787, top bar *Score* | `oneshot-solo-dashboard` :8788 (Basic auth, the token as password), top bar `Jam · non-deterministic · one orchestrator · <host>:8788` | |
+| dashboard | `oneshot-dashboard` :8787, top bar *Score* | `oneshot-solo-dashboard` :8788 (same sign-in as oneshot's: `/login` with an account from `state/dashboard-users.json`; the token still works as Basic auth), top bar `Jam · non-deterministic · one orchestrator · <host>:8788` | |
 | board | `oneshot-board` :3100, `oneshot-board-collector` | none; Solo's dashboard is its board (3101 and `oneshot_board_solo` reserved) | |
 | units | `oneshot-conductor`, `oneshot-window.timer` | `oneshot-solo-conductor`, `oneshot-solo-window.timer` | the 01:00 reboot and the `01:10-00:50` window |
 | quota park | `/srv/oneshot/state/PAUSE-QUOTA` | `/srv/oneshot-solo/state/PAUSE-QUOTA`, and it reads oneshot's (`ONESHOT_PEER_STATE_DIRS`) | the subscription's limit |
@@ -136,6 +136,23 @@ sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run reap'          # wor
 sudo /srv/oneshot-solo/scripts/setup-server-solo.sh --check
 curl -u anyone:$ONESHOT_DASHBOARD_TOKEN http://172.30.1.64:8788/
 ```
+
+**Dashboard accounts.** People sign in at `http://172.30.1.64:8788/login`; a script presents
+the token as the Basic-auth password or once as `?token=`. Accounts are scrypt hashes in
+`/srv/oneshot-solo/state/dashboard-users.json` (mode 0600), the same file format as oneshot's,
+so the two dashboards can share one set of accounts: copy oneshot's file across as root,
+`install -m 0600 -o oneshot -g oneshot /srv/oneshot/state/dashboard-users.json /srv/oneshot-solo/state/dashboard-users.json`,
+or manage Solo's own:
+
+```sh
+sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent dashboard-user -- add <username>'
+sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent dashboard-user -- remove <username>'
+sudo -u oneshot -H bash -c 'cd /srv/oneshot-solo && npm run --silent dashboard-user -- list'
+```
+
+The server re-reads the file when it changes, so no restart. Sessions last 12 hours, are
+signed with `ONESHOT_DASHBOARD_TOKEN` (so rotating the token signs everyone out), and an
+address is locked out for 15 minutes after five failed sign-ins.
 
 **Refreshing `hrdb_solo`.** It is one long-lived database: every verify writes into it and it
 drifts from the baseline. When test data starts colliding across tickets, while no Solo run

@@ -22,10 +22,15 @@
  * or Referer names another site is refused, so a page elsewhere in the
  * operator's browser cannot queue work on this desk.
  *
+ * Off loopback a person signs in at `/login` with an account from
+ * scripts/dashboard/users.ts (`npm run dashboard-user`) and gets a session
+ * cookie signed with ONESHOT_DASHBOARD_TOKEN; a script can still present the
+ * token itself as a Basic-auth password or once as `?token=` — the same door
+ * oneshot's dashboard has, so one set of accounts serves both.
+ *
  * Importing this module starts nothing: the server is created and bound only
  * when the file is run as the entry point, so a test can import rows().
  */
-import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
@@ -35,6 +40,9 @@ import { conductorLive, enqueue, queued, startConductor } from '../src/lib/queue
 import { buildReportModel, renderHtml } from '../src/lib/report.js';
 import { allRuns, fmtDuration, fmtTokens, type RunSummary } from '../src/lib/telemetry.js';
 import { TOPBAR_STYLE, topBar } from '../src/lib/dashboardid.js';
+import { authorise, sessionUser } from './dashboard/auth.js';
+import { handleLogin } from './dashboard/login.js';
+import { loadUsers } from './dashboard/users.js';
 
 const PORT = Number(envOr('ONESHOT_DASHBOARD_PORT', '8787'));
 /** Loopback unless told otherwise; off loopback a token is required (refusalForBinding). */
@@ -51,21 +59,6 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 export function refusalForBinding(host: string, token: string): string | null {
   if (LOOPBACK.has(host) || token !== '') return null;
   return `ONESHOT_DASHBOARD_HOST=${host} is not loopback and ONESHOT_DASHBOARD_TOKEN is unset — refusing to listen off loopback without a token`;
-}
-
-/**
- * Whether a request may be served. No token configured means open — the
- * server is on loopback then. With one, every request must carry it as the
- * password of a Basic auth header (any user name); compared in constant time.
- */
-export function authorised(req: Pick<IncomingMessage, 'headers'>, token: string): boolean {
-  if (token === '') return true;
-  const h = req.headers.authorization;
-  if (typeof h !== 'string' || !h.startsWith('Basic ')) return false;
-  const decoded = Buffer.from(h.slice(6), 'base64').toString('utf8');
-  const given = decoded.slice(decoded.indexOf(':') + 1);
-  const a = Buffer.from(given); const b = Buffer.from(token);
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /** Every run we can show, live and archived, newest first — the list `npm run status` prints. */
@@ -167,7 +160,7 @@ const NOTICES = new Map<string, string>([
  * The index. `params` is the query string a POST redirected back with:
  * `?queued=<iid>` confirms a queued ticket, `?conductor=started|busy` a start.
  */
-export function index(params: URLSearchParams = new URLSearchParams()): string {
+export function index(params: URLSearchParams = new URLSearchParams(), user: string | null = null): string {
   const all = rows();
   // The run in flight first: what the desk is working on now is the first question.
   const list = [...all.filter((r) => r.live), ...all.filter((r) => !r.live)];
@@ -230,10 +223,11 @@ export function index(params: URLSearchParams = new URLSearchParams()): string {
   .notice { margin: 0 0 1rem; padding: .5rem .75rem; border-radius: 6px;
             background: color-mix(in srgb, #2563eb 14%, transparent) }
   .queue { margin: 0 0 1.25rem } .queue ul { margin: .25rem 0 0; padding-left: 1.25rem }
-  tr.live td { background: color-mix(in srgb, #2563eb 7%, transparent) }${TOPBAR_STYLE}
+  tr.live td { background: color-mix(in srgb, #2563eb 7%, transparent) }
+  .who { font-size: .8rem; font-weight: 400; opacity: .7; margin-left: .75rem } .who a { color: inherit }${TOPBAR_STYLE}
 </style>
 ${topBar(HOST, PORT)}
-<h1>Oneshot runs</h1>
+<h1>Oneshot runs${user ? ` <span class="who">${esc(user)} · <a href="/logout">sign out</a></span>` : ''}</h1>
 <p class="sub">${list.length} run${list.length === 1 ? '' : 's'} — click a ticket for its attempts, checkpoints and transcript. Tokens are estimates. Refresh for current state.</p>
 ${notices.map((n) => `<p class="notice">${n}</p>`).join('\n')}
 <div class="bar">
@@ -322,17 +316,24 @@ async function post(req: IncomingMessage, path: string): Promise<Reply> {
 }
 
 function main(): void {
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://localhost:${PORT}`);
     const send = (code: number, body: string, type = 'text/html; charset=utf-8'): void => {
       res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
       res.end(body);
     };
-    const fail = (err: unknown): void => send(500, `<pre>${esc((err as Error).message)}</pre>`);
-    if (!authorised(req, TOKEN)) {
-      res.writeHead(401, { 'www-authenticate': 'Basic realm="oneshot-solo"', 'content-type': 'text/plain', 'cache-control': 'no-store' });
-      return res.end('Unauthorized');
+    const fail = (err: unknown): void => {
+      if (res.headersSent) { res.end(); return; }
+      send(500, `<pre>${esc((err as Error).message)}</pre>`);
+    };
+    // The sign-in form is served before the door it opens; everything else waits behind it.
+    try {
+      if (TOKEN && (await handleLogin(req, res, url, TOKEN))) return;
+    } catch (err) {
+      return fail(err);
     }
+    const users = loadUsers();
+    if (!authorise(req, res, url, TOKEN, users)) return;
 
     // Only a POST changes anything; `GET /run` is not a route.
     if (req.method === 'POST') {
@@ -345,7 +346,7 @@ function main(): void {
     }
 
     try {
-      if (url.pathname === '/') return send(200, index(url.searchParams));
+      if (url.pathname === '/') return send(200, index(url.searchParams, TOKEN ? sessionUser(req, TOKEN, users) : null));
 
       const m = url.pathname.match(/^\/run\/(\d+)$/);
       if (m) {
@@ -383,7 +384,7 @@ function main(): void {
   const refusal = refusalForBinding(HOST, TOKEN);
   if (refusal) { console.error(refusal); process.exit(1); }
   server.listen(PORT, HOST, () => {
-    console.log(`\n  Oneshot dashboard  →  http://${LOOPBACK.has(HOST) ? 'localhost' : HOST}:${PORT}${TOKEN ? '  (Basic auth: any user, the token as password)' : ''}\n`);
+    console.log(`\n  Oneshot Solo dashboard  →  http://${LOOPBACK.has(HOST) ? 'localhost' : HOST}:${PORT}${TOKEN ? '  (sign-in required; the token works as Basic auth)' : ''}\n`);
     console.log('  Lists every run. Click a ticket for its attempts, checkpoints');
     console.log('  and transcript. Type a ticket number and press Run to queue it');
     console.log('  for the conductor. Refresh for current state.');
