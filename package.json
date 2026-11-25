@@ -13,7 +13,7 @@
     "deps:verify": "tsx scripts/verify-deps.ts",
     "hooks:verify": "bash scripts/verify-hooks.sh",
     "check": "tsc --noEmit && for f in hooks/*.cjs hooks/packs/*/*.cjs; do node --check \"$f\" || exit 1; done && echo 'check clean'",
-    "test": "tsx --test src/lib/*.test.ts src/ticket/*.test.ts scripts/*.test.ts scripts/dashboard/*.test.ts",
+    "test": "tsx --test src/lib/*.test.ts src/ticket/*.test.ts src/conductor/*.test.ts scripts/*.test.ts scripts/dashboard/*.test.ts",
     "dashboard": "tsx scripts/serve.ts",
     "board:feed": "tsx scripts/board-feed.ts",
     "dashboard-user": "tsx scripts/dashboard-user.ts",
