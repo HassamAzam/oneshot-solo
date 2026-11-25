@@ -22,7 +22,7 @@ import { notifyNeedsAction } from '../lib/actionalert.js';
 import { readJournal, type RunJournal } from '../lib/journal.js';
 import { log } from '../lib/log.js';
 import { pauseReason, pauseWorker } from '../lib/pause.js';
-import { isOperator, requeue, takeNext, type QueueEntry } from '../lib/queue.js';
+import { done, isOperator, recoverInflight, requeue, takeNext, type QueueEntry } from '../lib/queue.js';
 import { quotaParked } from '../lib/quota.js';
 import { isReachable, netState } from '../lib/reachability.js';
 import { triage } from '../ticket/scan.js';
@@ -32,6 +32,10 @@ import { GONE } from './watcher.js';
 export interface WorkerDeps {
   takeNext(): QueueEntry | null;
   requeue(e: QueueEntry): void;
+  /** The entry's run ended for good: release it from the in-flight dir. */
+  done(e: QueueEntry): void;
+  /** Put back what a conductor that died left in flight. */
+  recover(): number[];
   runTicket(iid: number, opts: { signal?: AbortSignal; force?: boolean }): Promise<RunTicketResult>;
   /** Label entries only: re-read the ticket and triage it alone. 'unknown' when GitLab did not answer. */
   eligible(iid: number): Promise<{ ok: true } | { ok: false; why: string } | 'unknown'>;
@@ -76,7 +80,7 @@ function held(): string | null {
 }
 
 const REAL: WorkerDeps = {
-  takeNext, requeue, runTicket, eligible, held, readJournal, pauseWorker,
+  takeNext, requeue, done, recover: recoverInflight, runTicket, eligible, held, readJournal, pauseWorker,
   alertPaused: (j, reason) => notifyNeedsAction({ iid: j.iid, title: j.title, url: j.url, runId: j.runId }, 'paused', reason),
 };
 
@@ -98,12 +102,20 @@ export async function workOnce(deps: WorkerDeps, ctl: WorkerControl, streak: { n
     }
     if (!ok.ok) {
       log.info(`dropped    #${e.iid}  ${ok.why}`);
+      deps.done(e);
       return e.iid;
     }
   }
 
   log.phase(`working    #${e.iid} (${e.by})`);
-  const r = await deps.runTicket(e.iid, { signal: ctl.signal, force: isOperator(e) });
+  let r: RunTicketResult;
+  try {
+    r = await deps.runTicket(e.iid, { signal: ctl.signal, force: isOperator(e) });
+  } catch (err) {
+    // The conductor's own failure, not the ticket's: the entry goes back.
+    deps.requeue(e);
+    throw err;
+  }
   log.info(`#${e.iid} ended ${r.status}${r.claimed ? '' : ' (not claimed)'}`);
   if (r.retry) {
     // GitLab did not answer: back to the head, and a tick's nap before asking again.
@@ -111,6 +123,7 @@ export async function workOnce(deps: WorkerDeps, ctl: WorkerControl, streak: { n
     return 'idle';
   }
   if (r.claimed && r.status === 'aborted') deps.requeue(e);
+  else deps.done(e);
 
   if (r.claimed) {
     const j = deps.readJournal(e.iid);
@@ -132,6 +145,8 @@ export async function workOnce(deps: WorkerDeps, ctl: WorkerControl, streak: { n
  */
 export async function workerLoop(ctl: WorkerControl, deps: WorkerDeps = REAL): Promise<void> {
   const streak = { n: 0 };
+  const back = deps.recover();
+  if (back.length) log.info(`requeued   ${back.map((i) => `#${i}`).join(', ')} — left in flight by a conductor that stopped hard`);
   let lastHeld: string | null = null;
   while (!ctl.stopping()) {
     const why = deps.held();

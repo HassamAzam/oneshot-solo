@@ -25,6 +25,15 @@ import { allRuns } from './telemetry.js';
 
 export const QUEUE_DIR: string = join(STATE, 'queue');
 
+/**
+ * Where the entry the worker took sits while its run is going: still on disk,
+ * so a conductor that dies hard (a second Ctrl-C, a reboot, an OOM kill) does
+ * not lose an operator's request — the next boot puts it back (recoverInflight).
+ */
+export const INFLIGHT_DIR: string = join(QUEUE_DIR, 'inflight');
+
+const inflightFor = (iid: number): string => join(INFLIGHT_DIR, `${iid}.json`);
+
 /** Where a conductor started from the dashboard writes its output. */
 export const CONDUCTOR_LOG: string = join(STATE, 'conductor.log');
 
@@ -98,6 +107,35 @@ export function enqueue(iid: number, by: QueueEntry['by'] = 'cli'): QueueEntry {
  */
 export function requeue(entry: QueueEntry): void {
   write(entry);
+  rmSync(inflightFor(entry.iid), { force: true });
+}
+
+/** The run an entry was taken for has ended for good: let the entry go. */
+export function done(entry: QueueEntry): void {
+  rmSync(inflightFor(entry.iid), { force: true });
+}
+
+/**
+ * Put back every entry a conductor took and never settled — it died with the
+ * run in flight. Called once when the worker starts; one conductor per
+ * checkout, so nothing in flight belongs to a live worker then. Returns the
+ * iids put back, at the head of their bands (their old `requestedAt`).
+ */
+export function recoverInflight(): number[] {
+  if (!existsSync(INFLIGHT_DIR)) return [];
+  const back: number[] = [];
+  for (const name of readdirSync(INFLIGHT_DIR)) {
+    const m = name.match(/^(\d+)\.json$/);
+    if (!m) continue;
+    const iid = Number(m[1]);
+    try {
+      const e = JSON.parse(readFileSync(inflightFor(iid), 'utf8')) as QueueEntry;
+      // An entry queued again meanwhile keeps its newer place.
+      if (!read(iid) && e.iid === iid) { write(e); back.push(iid); }
+    } catch { /* unreadable: dropped below */ }
+    rmSync(inflightFor(iid), { force: true });
+  }
+  return back.sort((a, b) => a - b);
 }
 
 /** Remove a ticket from the queue. False when it was not queued. */
@@ -116,14 +154,22 @@ export function dequeue(): QueueEntry | null {
 }
 
 /**
- * What the worker takes next: the head of the queue, taken off it — or null,
- * with the queue untouched, while a run journal is live (a `--ticket` run in
- * another terminal holds the desk too).
+ * What the worker takes next: the head of the queue, moved off it into
+ * `inflight/` until the worker says how its run ended (done / requeue) — or
+ * null, with the queue untouched, while a run journal is live (a `--ticket`
+ * run in another terminal holds the desk too).
  */
 export function takeNext(): QueueEntry | null {
-  if (!queued().length) return null;
+  const next = queued()[0];
+  if (!next) return null;
   if (allRuns().some((r) => r.live)) return null;
-  return dequeue();
+  mkdirSync(INFLIGHT_DIR, { recursive: true });
+  try {
+    renameSync(fileFor(next.iid), inflightFor(next.iid));
+  } catch {
+    return null;   // removed under us (the watcher, the board): nothing taken this time
+  }
+  return next;
 }
 
 /** Whether the conductor is up: its pid file names a live process. */

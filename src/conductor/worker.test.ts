@@ -18,6 +18,8 @@ function fake(queue: QueueEntry[], over: Partial<WorkerDeps> = {}) {
   const deps: WorkerDeps = {
     takeNext: () => { calls.push(['take', null]); return q.shift() ?? null; },
     requeue: (e) => { calls.push(['requeue', e]); q.unshift(e); },
+    done: (e) => { calls.push(['done', e.iid]); },
+    recover: () => { calls.push(['recover', null]); return []; },
     runTicket: async (iid, opts) => { calls.push(['run', [iid, opts.force]]); return { status: 'done', claimed: true }; },
     eligible: async () => ({ ok: true }),
     held: () => null,
@@ -154,4 +156,24 @@ test('an entry GitLab says does not exist is dropped, and the one behind it runs
   await workOnce(deps, ctl, streak);
   assert.deepEqual(ran, [32, 33]);
   assert.equal(q.length, 0);
+});
+
+test('a finished or dropped entry is released; one whose run throws goes back to the head', async () => {
+  const finished = fake([label(40)]);
+  await workOnce(finished.deps, ctl, { n: 0 });
+  assert.deepEqual(finished.calls.filter(([k]) => k === 'done').map(([, a]) => a), [40]);
+  const dropped = fake([label(41)], { eligible: async () => ({ ok: false, why: 'carries In Review' }) });
+  await workOnce(dropped.deps, ctl, { n: 0 });
+  assert.deepEqual(dropped.calls.filter(([k]) => k === 'done').map(([, a]) => a), [41]);
+  const e = op(42);
+  const threw = fake([e], { runTicket: async () => { throw new Error('ENOSPC: no space left on device'); } });
+  await assert.rejects(workOnce(threw.deps, ctl, { n: 0 }), /ENOSPC/);
+  assert.equal(threw.calls.find(([k]) => k === 'requeue')![1], e);
+  assert.ok(!threw.calls.some(([k]) => k === 'done'));
+});
+
+test('the loop first recovers what a conductor that died left in flight', async () => {
+  const { calls, deps } = fake([]);
+  await workerLoop({ stopping: () => true, nap: async () => {} }, deps);
+  assert.equal(calls[0]![0], 'recover');
 });

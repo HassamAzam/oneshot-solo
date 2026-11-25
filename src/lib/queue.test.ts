@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { enqueue, queued, dequeue, remove, conductorLive, startConductor, takeNext, requeue, isOperator, QUEUE_DIR } from './queue.js';
+import { enqueue, queued, dequeue, remove, conductorLive, startConductor, takeNext, requeue, isOperator, done, recoverInflight, QUEUE_DIR, INFLIGHT_DIR } from './queue.js';
 import { PID_FILE, RUNS } from './config.js';
 
 test('enqueue is idempotent and queued() is oldest-first', () => {
@@ -98,4 +98,31 @@ test('a label entry file is read back', () => {
   mkdirSync(QUEUE_DIR, { recursive: true });
   writeFileSync(join(QUEUE_DIR, '40.json'), JSON.stringify({ iid: 40, requestedAt: 5, by: 'label' }));
   assert.deepEqual(queued(), [{ iid: 40, requestedAt: 5, by: 'label' }]);
+});
+
+test('a taken entry stays on disk until its run is done; recovery after a hard stop puts it back at the head', () => {
+  clear();
+  enqueue(50, 'dashboard'); enqueue(51, 'label');
+  const e = takeNext()!;
+  assert.equal(e.iid, 50);
+  assert.deepEqual(queued().map((q) => q.iid), [51], 'not listed while it runs');
+  assert.equal(existsSync(join(INFLIGHT_DIR, '50.json')), true, 'but still on disk');
+  // The conductor died with the run in flight: the next boot recovers it.
+  assert.deepEqual(recoverInflight(), [50]);
+  assert.deepEqual(queued()[0], e);
+  assert.equal(existsSync(join(INFLIGHT_DIR, '50.json')), false);
+  // Taken again and finished: gone for good.
+  done(takeNext()!);
+  assert.equal(existsSync(join(INFLIGHT_DIR, '50.json')), false);
+  assert.deepEqual(queued().map((q) => q.iid), [51]);
+  assert.deepEqual(recoverInflight(), []);
+});
+
+test('requeue clears the in-flight copy', () => {
+  clear();
+  enqueue(52, 'dashboard');
+  const e = takeNext()!;
+  requeue(e);
+  assert.equal(existsSync(join(INFLIGHT_DIR, '52.json')), false);
+  assert.deepEqual(queued(), [e]);
 });
