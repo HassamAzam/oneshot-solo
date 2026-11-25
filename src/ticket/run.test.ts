@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
 import {
-  attemptLoop, claimTicket, decideClaim, leaseFor, outcomeOf, CLAIM_COOLDOWN_MS,
+  attemptLoop, claimTicket, decideClaim, leaseFor, outcomeOf, runTicketWith, CLAIM_COOLDOWN_MS,
   type AttemptPrep, type LeaseDeps,
 } from './run.js';
 import { artifactDir, artifactFiles, runDir } from '../lib/config.js';
@@ -345,4 +345,28 @@ test('outcomeOf maps a machine API error to a paused abort and a ticket one to a
   assert.deepEqual(await outcomeOf(out('failed', { apiError: { scope: 'ticket', message: 'prompt is too long' } }) as never, 'b', 1, deps),
     { kind: 'blocked', why: 'the API refused the session: prompt is too long', apiError: true });
   assert.equal(classified, 0);
+});
+
+test('runTicket reports an unreadable ticket as retry, and a refused claim as not claimed whatever the old journal says', async () => {
+  const never = async () => { throw new Error('must not run'); };
+  const unreadable = await runTicketWith({
+    getIssue: async () => ({ ok: false, kind: 'network', status: 0, data: null }) as never,
+    claimTicket: never as never, runClaimed: never as never,
+  }, 70, {});
+  assert.deepEqual(unreadable, { status: 'aborted', claimed: false, retry: true });
+
+  ensureRunDirs(71); writeJournal({ runId: 'r-old', iid: 71, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'aborted', phases: [] });
+  const refused = await runTicketWith({
+    getIssue: async () => ({ ok: true, kind: 'ok', status: 200, data: { iid: 71, title: 't' } }) as never,
+    claimTicket: async () => ({ refused: 'claimed by run r-theirs (another conductor)' }),
+    runClaimed: never as never,
+  }, 71, {});
+  assert.deepEqual(refused, { status: 'aborted', claimed: false });
+
+  const ran = await runTicketWith({
+    getIssue: async () => ({ ok: true, kind: 'ok', status: 200, data: { iid: 72, title: 't' } }) as never,
+    claimTicket: async () => ({ runId: 'r-72', resuming: false, existing: null }),
+    runClaimed: async () => 'done',
+  }, 72, {});
+  assert.deepEqual(ran, { status: 'done', claimed: true });
 });

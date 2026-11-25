@@ -372,18 +372,47 @@ export async function claimTicket(
  * A fresh claim archives the earlier run's directory and starts from scratch
  * (leaseFor); nothing of the earlier run is carried into this one.
  */
-export async function runTicket(iid: number, opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<RunJournal['status']> {
-  const issue = await getIssue(iid);
+export async function runTicket(iid: number, opts: RunOpts = {}): Promise<RunTicketResult> {
+  return runTicketWith(REAL_RUN, iid, opts);
+}
+
+export type RunOpts = { signal?: AbortSignal; force?: boolean };
+
+/**
+ * How a runTicket call ended. `claimed` says whether this call held the ticket
+ * at all — a refused claim reports the old journal's status, which may well be
+ * `aborted`, and must not be mistaken for this run's. `retry` marks a ticket
+ * that could not even be read (GitLab did not answer): asked again later, it
+ * may run.
+ */
+export interface RunTicketResult { status: RunJournal['status']; claimed: boolean; retry?: true }
+
+export interface RunDeps {
+  getIssue: (iid: number) => Promise<{ ok: boolean; kind?: string; status?: number; data?: { title: string } | null }>;
+  claimTicket: (iid: number, title: string, opts: { force?: boolean }) => Promise<ClaimResult>;
+  /** Everything after the claim: prepare, run the session, finish; resolves to the journal's final status. */
+  runClaimed: (iid: number, claimed: Exclude<ClaimResult, { refused: string }>, opts: RunOpts) => Promise<RunJournal['status']>;
+}
+
+const REAL_RUN: RunDeps = { getIssue, claimTicket: (iid, title, opts) => claimTicket(iid, title, opts), runClaimed };
+
+export async function runTicketWith(deps: RunDeps, iid: number, opts: RunOpts = {}): Promise<RunTicketResult> {
+  const issue = await deps.getIssue(iid);
   if (!issue.ok || !issue.data) {
     log.error(`cannot read #${iid} — not claiming`, { kind: issue.kind, status: issue.status });
-    return 'aborted';
+    return { status: 'aborted', claimed: false, retry: true };
   }
 
-  const claimed = await claimTicket(iid, issue.data.title, opts);
+  const claimed = await deps.claimTicket(iid, issue.data.title, opts);
   if ('refused' in claimed) {
     log.warn(`#${iid} not claimed: ${claimed.refused}`);
-    return readJournal(iid)?.status ?? 'aborted';
+    return { status: readJournal(iid)?.status ?? 'aborted', claimed: false };
   }
+  return { status: await deps.runClaimed(iid, claimed, opts), claimed: true };
+}
+
+/** The claimed part of a run: prepare, run the session, finish. Returns the journal's final status. */
+async function runClaimed(iid: number, claimed: Exclude<ClaimResult, { refused: string }>, opts: RunOpts): Promise<RunJournal['status']> {
   const { runId, resuming, existing } = claimed;
 
   try {

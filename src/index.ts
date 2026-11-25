@@ -173,7 +173,7 @@ async function tick(): Promise<void> {
   if (ticketArg !== null) {
     log.phase(`targeting #${ticketArg}`);
     // Naming the ticket is the operator's say-so: it bypasses the blocked cooldown.
-    log.info(`#${ticketArg} ended ${await runTicket(ticketArg, { signal: aborter.signal, force: true })}`);
+    log.info(`#${ticketArg} ended ${(await runTicket(ticketArg, { signal: aborter.signal, force: true })).status}`);
     return;
   }
 
@@ -208,7 +208,7 @@ async function tick(): Promise<void> {
 function dispatch(iid: number, force: boolean): void {
   runningIid = iid;
   running = runTicket(iid, { signal: aborter.signal, force })
-    .then((status) => log.info(`#${iid} ended ${status}`))
+    .then((r) => log.info(`#${iid} ended ${r.status}`))
     .catch((err: Error) => log.error(`#${iid} run threw`, { error: err.message }))
     .finally(() => { running = null; runningIid = null; });
 }
