@@ -116,8 +116,6 @@ export interface PackInput {
   others: Array<{ rel: string; path: string; bytes: number }>;
   /** The run's evals.json, as written, when it exists. */
   evalsPath: string | null;
-  /** The run report (src/lib/report.ts), rendered; null when it could not be built. */
-  reportHtml: string | null;
   /** The run ended at the open MR, handed to the team. */
   handedOff?: boolean;
   /** What the hand-off's readiness check found. */
@@ -336,9 +334,6 @@ export function packEntries(input: PackInput): DriveEntry[] {
       key: `shot:${s.file}`, name: s.file, mime: s.file.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg',
       folder: 'shots', source: { kind: 'file', path: s.path },
     });
-  }
-  if (input.reportHtml) {
-    entries.push({ key: 'report', name: '11 Run report.html', mime: 'text/html', source: { kind: 'text', text: input.reportHtml } });
   }
   const fits = input.others.filter((o) => o.bytes <= MAX_FILE_BYTES);
   const tooBig = input.others.filter((o) => o.bytes > MAX_FILE_BYTES);

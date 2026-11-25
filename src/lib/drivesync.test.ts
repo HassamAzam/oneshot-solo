@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import './test-scratch-home.js';
 import './test-project-env.js';
 import { artifactDir, artifactFiles, runDir } from './config.js';
-import { driveConfig, othersOf, packInputFor, reportOf, syncDrive } from './drivesync.js';
+import { driveConfig, othersOf, packInputFor, syncDrive } from './drivesync.js';
 import { packEntries } from './drivepack.js';
 import type { RunJournal } from './journal.js';
 
@@ -93,15 +93,13 @@ test('othersOf skips dotfiles, the named artifacts and top-level screenshots, an
   assert.equal(others[1]!.path, join(dir, 'test-data.json'));
 });
 
-test('a report that cannot be built leaves no report entry, and the pass goes on', () => {
-  // Nothing to report from: no journal on disk, no transcripts.
+test('a handed-off journal reaches the pack: the README says so and lists the findings', () => {
   const iid = 43;
   mkdirSync(artifactDir(iid), { recursive: true });
-  const input = packInputFor({ ...journal(iid), status: 'done', handedOff: true, handoffFindings: ['GitLab says conflict'] });
-  assert.equal(input.reportHtml, null);
+  const input = packInputFor({ ...journal(iid), merged: false, status: 'done', handedOff: true, handoffFindings: ['GitLab says conflict'] });
   assert.equal(input.handedOff, true);
   assert.deepEqual(input.handoffFindings, ['GitLab says conflict']);
-  assert.ok(!packEntries(input).some((e) => e.key === 'report'));
-  // A renderer that throws is a warning and no report, never a failed pass.
-  assert.equal(reportOf(iid, () => { throw new Error('transcript too large'); }), null);
+  const readme = (packEntries(input)[0]!.source as { text: string }).text;
+  assert.match(readme, /handed over for review/);
+  assert.match(readme, /## Look at this before merging\n- GitLab says conflict/);
 });

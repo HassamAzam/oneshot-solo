@@ -26,7 +26,6 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
 import { DRY_RUN, PROJECT_TARGET, artifactDir, artifactFiles, envOr, expandPath, runDir, type ArtifactFiles } from './config.js';
 import { EVALS_FILE, readEvals } from './evalsrecord.js';
-import { buildReportModel, renderHtml } from './report.js';
 import { Drive, DriveError } from './gdrive.js';
 import {
   FILES_FOLDER, GOOGLE_SHEET, INDEX_HEADER, INDEX_NAME, SHOTS_FOLDER, demoPdfHtml, findIndexRow, indexRow, packEntries, sameRow,
@@ -98,21 +97,6 @@ export function othersOf(dir: string, files: ArtifactFiles): Array<{ rel: string
   return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
-const renderReport = (iid: number): string | null => {
-  const model = buildReportModel(runDir(iid));
-  return model ? renderHtml(model) : null;
-};
-
-/** The run's report page, or null when it cannot be built — never a reason to stop the pass. */
-export function reportOf(iid: number, render: (iid: number) => string | null = renderReport): string | null {
-  try {
-    return render(iid);
-  } catch (err) {
-    log.warn(`drive: run report for #${iid} not built`, { error: (err as Error).message.slice(0, 160) });
-    return null;
-  }
-}
-
 /** Every artifact the run left behind, read from `state/runs/<iid>/` for `packEntries`. */
 export function packInputFor(j: RunJournal): PackInput {
   const iid = j.iid;
@@ -145,7 +129,6 @@ export function packInputFor(j: RunJournal): PackInput {
     shots: shotsOf(dir, cases),
     others: othersOf(dir, files),
     evalsPath: existsSync(join(runDir(iid), EVALS_FILE)) ? join(runDir(iid), EVALS_FILE) : null,
-    reportHtml: reportOf(iid),
     handedOff: j.handedOff,
     handoffFindings: j.handoffFindings,
   };

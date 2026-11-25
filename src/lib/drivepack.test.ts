@@ -13,7 +13,7 @@ const ISSUE = 'https://gitlab.arbisoft.com/arbisoft/erp/-/issues/9002';
 const base = (over: Partial<PackInput> = {}): PackInput => ({
   iid: 9002, title: 'Page titles', issueUrl: ISSUE, attempts: [],
   ticketMd: null, reproMd: null, designMd: null, planMd: null, cases: null, verifyMd: null, result: null, ledgerMd: null, evals: null, shots: [],
-  others: [], evalsPath: null, reportHtml: null,
+  others: [], evalsPath: null,
   ...over,
 });
 
@@ -291,16 +291,16 @@ test('a file over 100 MB is listed as skipped, not uploaded', () => {
   assert.match((entries[0]!.source as { text: string }).text, /- Files\/big\.webm — skipped, 150 MB \(over the 100 MB limit\)/);
 });
 
-test('the raw evals and the run report are in the folder', () => {
-  const entries = packEntries(base({ evals: { iid: 9002, rounds: [] } as never, evalsPath: '/r/evals.json', reportHtml: '<html>report</html>' }));
+test('the raw evals sit right after the rendered ones; the run report is never uploaded', () => {
+  const entries = packEntries(base({ evals: { iid: 9002, rounds: [] } as never, evalsPath: '/r/evals.json' }));
   const keys = entries.map((e) => e.key);
-  assert.ok(keys.indexOf('evals-raw') === keys.indexOf('evals') + 1, 'the raw record sits right after the rendered one');
-  const by = Object.fromEntries(entries.map((e) => [e.key, e]));
-  assert.deepEqual([by['evals-raw']!.name, by['evals-raw']!.mime, by['evals-raw']!.convertTo], ['09 Stage evals (raw).json', 'application/json', undefined]);
-  assert.deepEqual(by['evals-raw']!.source, { kind: 'file', path: '/r/evals.json' });
-  assert.deepEqual([by.report!.name, by.report!.mime, by.report!.convertTo], ['11 Run report.html', 'text/html', undefined]);
-  assert.deepEqual(by.report!.source, { kind: 'text', text: '<html>report</html>' });
-  assert.ok(!packEntries(base()).some((e) => e.key === 'report' || e.key === 'evals-raw'), 'neither when absent');
+  assert.equal(keys.indexOf('evals-raw'), keys.indexOf('evals') + 1);
+  const raw = entries.find((e) => e.key === 'evals-raw')!;
+  assert.deepEqual([raw.name, raw.mime, raw.convertTo], ['09 Stage evals (raw).json', 'application/json', undefined]);
+  assert.deepEqual(raw.source, { kind: 'file', path: '/r/evals.json' });
+  assert.ok(!packEntries(base()).some((e) => e.key === 'evals-raw'), 'none when there is no evals.json');
+  // The report carries the session transcripts: it stays on the desk (docs/GDRIVE.md).
+  assert.ok(!keys.includes('report'));
 });
 
 test('a handed-off run says so in the README and the index', () => {
