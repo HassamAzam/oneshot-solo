@@ -193,7 +193,8 @@ export async function attemptLoop(
       orchestrator: tel.orchestrator, handoffs: tel.handoffs,
     });
     safely(ctx.iid, 'log the attempt\'s telemetry', () => logTelemetry(ctx.iid, lap, out.durationMs ?? endedAt - startedAt, tel), undefined);
-    if (out.status !== 'infra' || lap + 1 - startLap >= MAX_INFRA_ATTEMPTS) return out;
+    // A refused request fails the same way every time: never another attempt.
+    if (out.apiError || out.status !== 'infra' || lap + 1 - startLap >= MAX_INFRA_ATTEMPTS) return out;
     resume = out.sessionId;
     lap += 1;
     log.warn(`#${ctx.iid} attempt ${lap - 1} died (${out.error ?? 'infra'}) — retrying as attempt ${lap}${resume ? ' with resume' : ''}`);
@@ -222,6 +223,12 @@ export async function outcomeOf(
   if (out.status === 'parked') {
     log.warn(`#${iid} parked for quota — resumes when the park lifts`);
     return { kind: 'aborted' };
+  }
+  // The API refused the session. The machine's problem pauses the worker and
+  // leaves the ticket resumable; the ticket's own blocks it.
+  if (out.apiError) {
+    const why = `the API refused the session: ${out.apiError.message}`;
+    return out.apiError.scope === 'machine' ? { kind: 'aborted', pause: why } : { kind: 'blocked', why, apiError: true };
   }
   let o = await deps.classify(out, branch, iid);
   for (let i = 1; i <= LOOKUP_RETRIES && o.kind === 'blocked' && o.why.startsWith(LOOKUP_FAILED); i += 1) {

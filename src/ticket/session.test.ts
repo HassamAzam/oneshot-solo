@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classifySessionEnd, foldFrame, newFrameFold, shouldPark, sessionEnv, queryOptions, sessionMcpServers, NO_STRUCTURED_OUTPUT } from './session.js';
+import { classifyApiError, classifySessionEnd, foldFrame, newFrameFold, shouldPark, sessionEnv, queryOptions, sessionMcpServers, NO_STRUCTURED_OUTPUT } from './session.js';
 import { ORCHESTRATOR_SCHEMA, SERVER_DENIED_TOOLS_REGEX } from './types.js';
 import { orchestratorTools, roster } from './roster.js';
 import { projectConfig } from '../lib/config.js';
@@ -306,4 +306,54 @@ test('queryOptions names the Claude executable only when ONESHOT_CLAUDE_BIN is s
   process.env.ONESHOT_CLAUDE_BIN = '/usr/bin/claude';
   assert.equal((queryOptions(input, io()) as Record<string, unknown>).pathToClaudeCodeExecutable, '/usr/bin/claude');
   delete process.env.ONESHOT_CLAUDE_BIN;
+});
+
+// ------------------------------------------------------------- API errors
+
+/** The 11-24 frame, verbatim from the 2.0.77 CLI's session log for #8901, in the SDK stream's shape. */
+const VERSION_TEXT = 'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.0.77 does not support this model; version 2.1.251 or newer is required. Run \'claude update\', or update the Claude desktop app, then try again.","details":{"error_code":"claude_code_version_too_old"}},"request_id":"req_011ChMXG4HW7pcFSAqKzTWRh"}';
+const VERSION_MESSAGE = 'Claude Code 2.0.77 does not support this model; version 2.1.251 or newer is required. Run \'claude update\', or update the Claude desktop app, then try again.';
+const apiFrame = (text: string, extra: Record<string, unknown> = {}) => ({
+  type: 'assistant', error: 'unknown', parent_tool_use_id: null, session_id: SID, uuid: 'u1',
+  message: { id: 'm-err', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, ...extra,
+});
+const TOO_LONG = 'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}';
+
+test('classifyApiError: the 11-24 version error is machine-level although tagged unknown', () => {
+  assert.deepEqual(classifyApiError('unknown', VERSION_TEXT), { scope: 'machine', message: VERSION_MESSAGE });
+  assert.equal(classifyApiError('', VERSION_TEXT)?.scope, 'machine', 'no tag at all: the text decides');
+});
+
+test('classifyApiError: account errors are machine-level; a plain invalid request is the ticket\'s; overloaded and 500 are retryable; prose is no API error', () => {
+  assert.equal(classifyApiError('authentication_failed', 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')?.scope, 'machine');
+  assert.equal(classifyApiError('unknown', 'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"no"}}')?.scope, 'machine');
+  assert.deepEqual(classifyApiError('invalid_request', TOO_LONG), { scope: 'ticket', message: 'prompt is too long: 210000 tokens > 200000 maximum' });
+  assert.equal(classifyApiError('unknown', 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')?.scope, 'retryable');
+  assert.equal(classifyApiError('server_error', 'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal"}}')?.scope, 'retryable');
+  assert.equal(classifyApiError('unknown', 'API Error: 400 not json at all')?.scope, 'retryable', 'unparseable: left to the CLI');
+  assert.equal(classifyApiError('unknown', 'The API Error: 400 page says so'), null);
+  assert.equal(classifyApiError('', 'Fixed the 400 error on the API'), null);
+});
+
+test('foldFrame stops on the first version-error frame, before any re-prompt', () => {
+  const f = newFrameFold();
+  foldFrame(f, init as never);
+  assert.equal(foldFrame(f, apiFrame(VERSION_TEXT) as never), 'stop');
+  assert.deepEqual(f.apiError, { scope: 'machine', message: VERSION_MESSAGE });
+  assert.equal(f.rateLimited, false, 'not a quota park');
+});
+
+test('a ticket-level error inside an agent does not stop the session; on the main thread it does', () => {
+  const inAgent = newFrameFold();
+  assert.equal(foldFrame(inAgent, apiFrame(TOO_LONG, { parent_tool_use_id: 'toolu_1' }) as never), 'continue');
+  assert.equal(inAgent.apiError, undefined);
+  const main = newFrameFold();
+  assert.equal(foldFrame(main, apiFrame(TOO_LONG) as never), 'stop');
+  assert.equal(main.apiError?.scope, 'ticket');
+  // A machine error inside an agent is the same account: it stops.
+  const machineInAgent = newFrameFold();
+  assert.equal(foldFrame(machineInAgent, apiFrame(VERSION_TEXT, { parent_tool_use_id: 'toolu_1' }) as never), 'stop');
+  // A retryable one never stops.
+  const busy = newFrameFold();
+  assert.equal(foldFrame(busy, apiFrame('API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}') as never), 'continue');
 });

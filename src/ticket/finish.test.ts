@@ -218,3 +218,23 @@ test('a blocked run tells the needs-action channel after the note; a hand-off as
   await finish(32, 'r-1', { kind: 'done', mr, result: ok, problems: [] }, review.d as never);
   assert.equal(review.calls.find(([k]) => k === 'alert')![1], 'handoff #32: !9 is open for review');
 });
+
+test('an abort with pause writes PAUSE through the worker\'s switch and alerts paused; no label, no note', async () => {
+  fresh(50); const { calls, d } = deps();
+  await finish(50, 'r-1', { kind: 'aborted', pause: 'the API refused the session: Claude Code 2.0.77 does not support this model' }, d as never);
+  assert.deepEqual(calls.filter(([k]) => k === 'labels' || k === 'note'), []);
+  assert.deepEqual(calls.find(([k]) => k === 'pause')![1], 'the API refused the session: Claude Code 2.0.77 does not support this model');
+  assert.equal(calls.find(([k]) => k === 'alert')![1], 'paused #50: the API refused the session: Claude Code 2.0.77 does not support this model');
+  assert.equal(readJournal(50)!.status, 'aborted');
+});
+
+test('an API-error block records stoppedBy and goes to Needs Human', async () => {
+  fresh(51); const { calls, d } = deps();
+  await finish(51, 'r-1', { kind: 'blocked', why: 'the API refused the session: prompt is too long', apiError: true }, d as never);
+  assert.deepEqual(calls.find(([k]) => k === 'labels')![1], { remove: ['Loop', 'In Review'], add: ['Needs Human'] });
+  const j = readJournal(51)!;
+  assert.equal(j.status, 'blocked'); assert.equal(j.stoppedBy, 'api-error');
+  fresh(52); const plain = deps();
+  await finish(52, 'r-1', { kind: 'blocked', why: 'needs a schema decision' }, plain.d as never);
+  assert.equal(readJournal(52)!.stoppedBy, undefined);
+});

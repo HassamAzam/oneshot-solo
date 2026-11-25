@@ -7,7 +7,8 @@ import {
   type ActionDeps, type ActionLedger,
 } from './actionalert.js';
 
-test('a blocked run and a handed-over MR are gates for a developer; nothing else stops in front of a person', () => {
+test('a blocked run, a handed-over MR and a paused worker are gates for a developer', () => {
+  assert.deepEqual(gateForStop('paused', ''), { key: 'paused', label: 'Solo paused — the machine needs a person', role: 'dev' });
   assert.deepEqual(gateForStop('blocked', 'worktree: git fetch failed'), { key: 'blocked', label: 'Blocked', role: 'dev' });
   assert.deepEqual(gateForStop('blocked', 'the orchestrator could not reach the plan'), { key: 'blocked', label: 'Blocked', role: 'dev' });
   assert.deepEqual(gateForStop('handoff', 'merge mode is manual'), { key: 'merge', label: 'MR ready to review and merge', role: 'dev' });

@@ -35,8 +35,8 @@ import { postTo, userIdForHandle } from './slack.js';
 export type ActionRole = 'dev' | 'qa';
 export interface Gate { key: string; label: string; role: ActionRole }
 
-/** How a Solo run can stop in front of a person: it blocked, or it handed an MR over unmerged. */
-export type StopKind = 'blocked' | 'handoff';
+/** How a Solo run can stop in front of a person: it blocked, it handed its open MR over, or the machine paused the worker. */
+export type StopKind = 'blocked' | 'handoff' | 'paused';
 
 /**
  * The gate a stop is waiting at, or null when the stop needs nobody. `reason`
@@ -45,6 +45,7 @@ export type StopKind = 'blocked' | 'handoff';
 export function gateForStop(status: StopKind, reason: string): Gate | null {
   if (status === 'handoff') return { key: 'merge', label: 'MR ready to review and merge', role: 'dev' };
   if (status === 'blocked') return { key: 'blocked', label: 'Blocked', role: 'dev' };
+  if (status === 'paused') return { key: 'paused', label: 'Solo paused — the machine needs a person', role: 'dev' };
   void reason;
   return null;
 }

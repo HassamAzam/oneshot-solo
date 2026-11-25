@@ -34,6 +34,7 @@ import { mdText } from '../lib/gitlabmd.js';
 import { readJournal, updateJournal } from '../lib/journal.js';
 import { reapWorktree, unpushedCommits } from '../lib/worktrees.js';
 import { stopRunApp } from '../lib/appserver.js';
+import { pauseWorker } from '../lib/pause.js';
 import { log } from '../lib/log.js';
 import { readiness } from './merge.js';
 import type { Outcome } from './outcome.js';
@@ -45,13 +46,14 @@ export interface FinishDeps {
   stopRunApp: typeof stopRunApp;
   reapWorktree: typeof reapWorktree;
   unpushedCommits: typeof unpushedCommits;
+  pauseWorker: typeof pauseWorker;
   sleep: (ms: number) => Promise<void>;
   /** The needs-action channel (src/lib/actionalert.ts): told after the note, never before the journal's facts. */
   notifyNeedsAction: typeof notifyNeedsAction;
 }
 
 const REAL: FinishDeps = {
-  editIssueLabels, addIssueNote, stopRunApp, reapWorktree, unpushedCommits, notifyNeedsAction,
+  editIssueLabels, addIssueNote, stopRunApp, reapWorktree, unpushedCommits, pauseWorker, notifyNeedsAction,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 };
 
@@ -114,11 +116,15 @@ export async function finish(iid: number, runId: string, outcome: Outcome, deps:
   if (outcome.kind === 'aborted') {
     updateJournal(iid, { status: 'aborted', stoppedAt: Date.now() });
     log.warn(`■ #${iid} aborted — resumable with --ticket ${iid}`);
+    if (outcome.pause) {
+      deps.pauseWorker(outcome.pause);
+      await deps.notifyNeedsAction({ iid, title: j?.title ?? '', url: j?.url ?? '', runId }, 'paused', outcome.pause);
+    }
     return;
   }
 
   if (outcome.kind === 'infra' || outcome.kind === 'blocked') {
-    updateJournal(iid, { blockedWhy: outcome.why });
+    updateJournal(iid, { blockedWhy: outcome.why, ...(outcome.kind === 'blocked' && outcome.apiError ? { stoppedBy: 'api-error' as const } : {}) });
     const detail = outcome.kind === 'infra'
       ? `Run \`${runId}\`, ${dur(elapsed)}: it ended without a verdict — the machinery failed, not the work. `
         + `Check the machine, then swap \`${L.blocked}\` for \`${L.entry}\` or run \`npm start -- --ticket ${iid}\`.`

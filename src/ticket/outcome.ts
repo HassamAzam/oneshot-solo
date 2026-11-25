@@ -23,9 +23,11 @@ import { log } from '../lib/log.js';
 
 export type Outcome =
   | { kind: 'done'; mr: MergeRequest; result: TicketResult; problems: string[] }
-  | { kind: 'blocked'; why: string }
+  /** `apiError`: the API refused the session (session.ts classifyApiError) — the worker counts these. */
+  | { kind: 'blocked'; why: string; apiError?: true }
   | { kind: 'infra'; why: string }
-  | { kind: 'aborted' };
+  /** `pause`: the machine or the account refused the session; the worker is paused with this reason. */
+  | { kind: 'aborted'; pause?: string };
 
 /**
  * The open MR whose source branch is `branch`, newest-updated first; null when

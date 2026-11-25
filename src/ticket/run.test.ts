@@ -325,3 +325,24 @@ test('the settle re-read is made with the new run id as mine, so its own fresh n
   assert.deepEqual(mines, [null, r.runId]);
 });
 
+
+test('attemptLoop never retries an API error, machine or ticket', async () => {
+  for (const scope of ['machine', 'ticket'] as const) {
+    let calls = 0;
+    const res = await attemptLoop(base as never, async () => { calls += 1; return out(scope === 'machine' ? 'infra' : 'failed', { apiError: { scope, message: 'm' } }) as never; }, 0, {
+      writeTicket: () => {}, digest: () => '', telemetry: () => ({ orchestrator: { turns: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, exact: false, model: '' }, handoffs: [] }),
+    });
+    assert.equal(calls, 1, scope);
+    assert.equal(res.apiError?.scope, scope);
+  }
+});
+
+test('outcomeOf maps a machine API error to a paused abort and a ticket one to an API-error block, without classifying', async () => {
+  let classified = 0;
+  const deps = { classify: async () => { classified += 1; return { kind: 'infra', why: 'x' } as never; }, sleep: async () => {} };
+  assert.deepEqual(await outcomeOf(out('infra', { apiError: { scope: 'machine', message: 'Claude Code 2.0.77 does not support this model' } }) as never, 'b', 1, deps),
+    { kind: 'aborted', pause: 'the API refused the session: Claude Code 2.0.77 does not support this model' });
+  assert.deepEqual(await outcomeOf(out('failed', { apiError: { scope: 'ticket', message: 'prompt is too long' } }) as never, 'b', 1, deps),
+    { kind: 'blocked', why: 'the API refused the session: prompt is too long', apiError: true });
+  assert.equal(classified, 0);
+});

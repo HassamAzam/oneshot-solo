@@ -71,8 +71,10 @@ export interface SessionOutput {
   result: TicketResult | null; resultSubtype?: string; error?: string;
   /** The orchestrator's own structured output: only whether the run finished. */
   orchestrator: OrchestratorResult | null;
-  /** What assembling the result could not read; any entry holds the merge. */
+  /** What assembling the result could not read; each entry is a finding in the hand-off note. */
   resultProblems: string[];
+  /** The API refused the session (classifyApiError): the attempt stopped at that frame and is never retried. */
+  apiError?: { scope: 'machine' | 'ticket'; message: string };
   turns: number; sessionId?: string; durationMs?: number; apiDurationMs?: number; costUsd?: number; modelUsage?: Record<string, unknown>;
   sawActivity: number; stderrTail: string;
 }
@@ -339,6 +341,60 @@ export interface FrameFold {
   limitSignals: string[];
   /** The CLI reported the subscription cap mid-stream: stop pulling and park. */
   rateLimited: boolean;
+  /** The API refused a request in a way no retry fixes: stop pulling (classifyApiError). */
+  apiError?: { scope: 'machine' | 'ticket'; message: string };
+}
+
+export type ApiErrorScope = 'machine' | 'ticket' | 'retryable';
+
+/** SDK error tags that name the account or the machine, not the request. */
+const MACHINE_TAGS = new Set([
+  'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required',
+  'billing_error', 'model_not_found', 'cloud_credential_error',
+]);
+const MACHINE_TYPES = new Set(['authentication_error', 'permission_error', 'billing_error']);
+const RETRYABLE_TYPES = new Set(['rate_limit_error', 'api_error', 'overloaded_error']);
+const RETRYABLE_STATUS = new Set([429, 500, 529]);
+/** The CLI is too old for the model — the 11-24 case, whose tag was only `unknown`. */
+const VERSION_TEXT_RE = /claude code \S+ does not support|version \S+ or newer is required|claude[_ ]code[_ ]version/i;
+const API_ERROR_RE = /^API Error: (\d{3})\b/;
+
+/**
+ * What an API error the CLI surfaced as an assistant frame means, or null when
+ * the text is not one. The CLI writes a refused request as a synthetic
+ * assistant message — `API Error: <status> <the API's JSON>` — and tags the
+ * frame, often only `unknown` (as on 11-24, `claude_code_version_too_old`). So
+ * the tag alone decides nothing: the JSON is read for its type and error code.
+ *
+ * - `machine`: the account or this machine's CLI. Every ticket would hit it.
+ * - `ticket`: a 400 invalid request that is none of those — this session's.
+ * - `retryable`: rate limits, overload, 500s, anything unreadable — the CLI and
+ *   the quota park already deal with these.
+ *
+ * A refused request is not retried by the SDK: the structured-output Stop hook
+ * re-prompts after it, which fails the same way, until the turn cap. That is
+ * why the caller stops at the first such frame.
+ */
+export function classifyApiError(tag: string, text: string): { scope: ApiErrorScope; message: string } | null {
+  const m = API_ERROR_RE.exec(text.trim());
+  if (!m) return null;
+  const status = Number(m[1]);
+  let type = '';
+  let code = '';
+  let message = '';
+  try {
+    const body = JSON.parse(text.trim().slice(m[0].length).trim()) as { error?: { type?: unknown; message?: unknown; details?: { error_code?: unknown } } };
+    type = typeof body.error?.type === 'string' ? body.error.type : '';
+    message = typeof body.error?.message === 'string' ? body.error.message : '';
+    code = typeof body.error?.details?.error_code === 'string' ? body.error.details.error_code : '';
+  } catch { /* not JSON: judged by status and text alone */ }
+  const said = message || text.trim().slice(0, 200);
+  if (MACHINE_TAGS.has(tag) || code === 'claude_code_version_too_old' || VERSION_TEXT_RE.test(text) || MACHINE_TYPES.has(type)) {
+    return { scope: 'machine', message: said };
+  }
+  if (RETRYABLE_STATUS.has(status) || RETRYABLE_TYPES.has(type)) return { scope: 'retryable', message: said };
+  if (status === 400 && type === 'invalid_request_error') return { scope: 'ticket', message: said };
+  return { scope: 'retryable', message: said };
 }
 
 export function newFrameFold(): FrameFold {
@@ -378,13 +434,24 @@ export function foldFrame(f: FrameFold, msg: SDKMessage, iid = 0): 'continue' | 
     // only when its text reads as a limit — `max_output_tokens` or
     // `overloaded` is the CLI recovering, not the account.
     const errTag = typeof msg.error === 'string' ? msg.error : '';
-    if (errTag && !f.settled) {
+    const synthetic = (msg.message as { model?: unknown } | undefined)?.model === '<synthetic>';
+    if ((errTag || synthetic) && !f.settled) {
       const content = (msg.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? [];
       const texts = content.map((c) => c.text ?? '').join(' ');
-      if (errTag === 'rate_limit' || looksLikeUsageLimit(texts)) {
+      if (errTag === 'rate_limit' || (errTag && looksLikeUsageLimit(texts))) {
         f.limitSignals.push(errTag, texts);
         f.rateLimited = true;
         f.out.error = `rate_limit: ${texts.slice(0, 200) || errTag}`;
+        return 'stop';
+      }
+      // A refused request: stop before the Stop hook re-prompts into the same
+      // refusal. A machine error is the account's, whoever's frame it is; a
+      // ticket error stops the run only when it is the orchestrator's own — an
+      // agent's is that agent's, and the orchestrator's retry rule deals with it.
+      const api = classifyApiError(errTag, texts);
+      const own = !msg.parent_tool_use_id && !(msg as { agent_id?: unknown }).agent_id;
+      if (api && (api.scope === 'machine' || (api.scope === 'ticket' && own))) {
+        f.apiError = { scope: api.scope, message: api.message };
         return 'stop';
       }
     }
@@ -640,7 +707,13 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
   }
 
   out.stderrTail = stderrTail;
-  if (shouldPark(fold)) {
+  if (fold.apiError) {
+    // Decided by the frame, not by how the aborted stream wound down; and
+    // never a quota park, whatever the text says.
+    out.apiError = fold.apiError;
+    out.error = `api_error (${fold.apiError.scope}): ${fold.apiError.message}`;
+    out.status = fold.apiError.scope === 'machine' ? 'infra' : 'failed';
+  } else if (shouldPark(fold)) {
     parkForQuota(limitSignals.join('\n'));
     out.status = 'parked';
   } else {

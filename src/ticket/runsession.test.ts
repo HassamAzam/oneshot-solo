@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
 import type { Options, query } from '@anthropic-ai/claude-agent-sdk';
-import { artifactDir, artifactFiles, projectConfig } from '../lib/config.js';
+import { PAUSE, PAUSE_QUOTA, artifactDir, artifactFiles, projectConfig } from '../lib/config.js';
 import { ensureRunDirs } from '../lib/journal.js';
 import { parseLedger, renderEntry } from './handoffs.js';
 import { runSessionWith, type SessionInput } from './session.js';
@@ -120,4 +120,24 @@ test('the ledger file is there, empty, before the first dispatch; one carried fr
     yield { type: 'result', subtype: 'error_max_turns', session_id: SID, num_turns: 1, errors: [] };
   }), input(cameBack, worktree().path));
   assert.equal(readFileSync(carriedLedger, 'utf8'), carried);
+});
+
+test('a version-error stream ends infra with apiError at its first frame, without parking or pausing', async () => {
+  const iid = 9090;
+  ensureRunDirs(iid);
+  const wt = worktree();
+  const text = 'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.0.77 does not support this model; version 2.1.251 or newer is required.","details":{"error_code":"claude_code_version_too_old"}}}';
+  const frame = { type: 'assistant', error: 'unknown', parent_tool_use_id: null, session_id: SID, message: { id: 'm', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] } };
+  let pulled = 0;
+  const out = await runSessionWith(scripted(async function* stream() {
+    yield init;
+    // The Stop hook's re-prompt would follow each error frame; the stream must never get that far.
+    for (let i = 0; i < 79; i += 1) { pulled += 1; yield frame; }
+  }), input(iid, wt.path));
+  assert.equal(pulled, 1, 'stopped at the first error frame');
+  assert.equal(out.status, 'infra');
+  assert.equal(out.apiError?.scope, 'machine');
+  assert.match(out.error ?? '', /^api_error \(machine\): Claude Code 2\.0\.77 does not support this model/);
+  assert.equal(existsSync(PAUSE_QUOTA), false, 'not a quota park');
+  assert.equal(existsSync(PAUSE), false, 'the session does not pause; finish does');
 });
