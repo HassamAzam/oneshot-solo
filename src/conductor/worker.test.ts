@@ -133,3 +133,25 @@ test('a take that throws is logged and the loop carries on', async () => {
   await workerLoop({ stopping: () => (stops += 1) > 3, nap: async () => {} }, deps);
   assert.ok(takes >= 2, 'the loop went on after the throw');
 });
+
+test('an entry GitLab cannot answer for goes back and the worker naps, rather than spinning', async () => {
+  let naps = 0; let runs = 0; let ticks = 0;
+  const { q, deps } = fake([op(30), label(31)], {
+    runTicket: async (): Promise<RunTicketResult> => { runs += 1; return { status: 'aborted', claimed: false, retry: true }; },
+  });
+  await workerLoop({ stopping: () => (ticks += 1) > 5, nap: async () => { naps += 1; } }, deps);
+  assert.equal(naps, runs, 'every retry is followed by a nap');
+  assert.equal(q[0]!.iid, 30, 'the entry is back at the head');
+});
+
+test('an entry GitLab says does not exist is dropped, and the one behind it runs', async () => {
+  const ran: number[] = [];
+  const { q, deps } = fake([op(32), label(33)], {
+    runTicket: async (iid): Promise<RunTicketResult> => { ran.push(iid); return iid === 32 ? { status: 'aborted', claimed: false } : { status: 'done', claimed: true }; },
+  });
+  const streak = { n: 0 };
+  await workOnce(deps, ctl, streak);
+  await workOnce(deps, ctl, streak);
+  assert.deepEqual(ran, [32, 33]);
+  assert.equal(q.length, 0);
+});

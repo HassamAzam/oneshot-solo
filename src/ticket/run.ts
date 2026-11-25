@@ -382,8 +382,8 @@ export type RunOpts = { signal?: AbortSignal; force?: boolean };
  * How a runTicket call ended. `claimed` says whether this call held the ticket
  * at all — a refused claim reports the old journal's status, which may well be
  * `aborted`, and must not be mistaken for this run's. `retry` marks a ticket
- * that could not even be read (GitLab did not answer): asked again later, it
- * may run.
+ * that could not even be read because GitLab did not answer (network, 5xx):
+ * asked again later, it may run. A 404 or a refusal is no retry.
  */
 export interface RunTicketResult { status: RunJournal['status']; claimed: boolean; retry?: true }
 
@@ -400,7 +400,10 @@ export async function runTicketWith(deps: RunDeps, iid: number, opts: RunOpts = 
   const issue = await deps.getIssue(iid);
   if (!issue.ok || !issue.data) {
     log.error(`cannot read #${iid} — not claiming`, { kind: issue.kind, status: issue.status });
-    return { status: 'aborted', claimed: false, retry: true };
+    // GitLab out of reach is worth asking again; a ticket that does not exist,
+    // or that this token may not read, is not — asking again only spins.
+    const blip = issue.kind === 'network' || issue.kind === 'server';
+    return blip ? { status: 'aborted', claimed: false, retry: true } : { status: 'aborted', claimed: false };
   }
 
   const claimed = await deps.claimTicket(iid, issue.data.title, opts);

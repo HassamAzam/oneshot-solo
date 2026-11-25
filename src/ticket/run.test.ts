@@ -370,3 +370,15 @@ test('runTicket reports an unreadable ticket as retry, and a refused claim as no
   }, 72, {});
   assert.deepEqual(ran, { status: 'done', claimed: true });
 });
+
+test('runTicket drops a ticket GitLab says does not exist or refuses; only a network or server failure is retried', async () => {
+  const never = async () => { throw new Error('must not run'); };
+  const read = (kind: string, status: number) => runTicketWith({
+    getIssue: async () => ({ ok: false, kind, status, data: null }) as never, claimTicket: never as never, runClaimed: never as never,
+  }, 73, {});
+  assert.deepEqual(await read('notfound', 404), { status: 'aborted', claimed: false });
+  assert.deepEqual(await read('auth', 403), { status: 'aborted', claimed: false });
+  assert.deepEqual(await read('client', 400), { status: 'aborted', claimed: false });
+  assert.deepEqual(await read('server', 502), { status: 'aborted', claimed: false, retry: true });
+  assert.deepEqual(await read('network', 0), { status: 'aborted', claimed: false, retry: true });
+});

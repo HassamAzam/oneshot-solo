@@ -105,7 +105,12 @@ export async function workOnce(deps: WorkerDeps, ctl: WorkerControl, streak: { n
   log.phase(`working    #${e.iid} (${e.by})`);
   const r = await deps.runTicket(e.iid, { signal: ctl.signal, force: isOperator(e) });
   log.info(`#${e.iid} ended ${r.status}${r.claimed ? '' : ' (not claimed)'}`);
-  if ((r.claimed && r.status === 'aborted') || r.retry) deps.requeue(e);
+  if (r.retry) {
+    // GitLab did not answer: back to the head, and a tick's nap before asking again.
+    deps.requeue(e);
+    return 'idle';
+  }
+  if (r.claimed && r.status === 'aborted') deps.requeue(e);
 
   if (r.claimed) {
     const j = deps.readJournal(e.iid);
