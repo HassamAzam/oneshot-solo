@@ -37,6 +37,10 @@ export const FILES_FOLDER = 'Files';
 /** A file in artifacts/ larger than this is named in the README as skipped rather than uploaded. */
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 
+/** How many files Files/ takes, and how many bytes in all; the rest is named in the README as skipped. */
+export const MAX_FILES = 200;
+export const MAX_FILES_BYTES = 500 * 1024 * 1024;
+
 const MIME: Record<string, string> = {
   '.json': 'application/json', '.md': 'text/markdown', '.txt': 'text/plain', '.log': 'text/plain', '.csv': 'text/csv',
   '.html': 'text/html', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webm': 'video/webm',
@@ -335,8 +339,16 @@ export function packEntries(input: PackInput): DriveEntry[] {
       folder: 'shots', source: { kind: 'file', path: s.path },
     });
   }
-  const fits = input.others.filter((o) => o.bytes <= MAX_FILE_BYTES);
   const tooBig = input.others.filter((o) => o.bytes > MAX_FILE_BYTES);
+  const fits: typeof input.others = [];
+  let over = 0;
+  let total = 0;
+  for (const o of input.others) {
+    if (o.bytes > MAX_FILE_BYTES) continue;
+    if (fits.length >= MAX_FILES || total + o.bytes > MAX_FILES_BYTES) { over += 1; continue; }
+    fits.push(o);
+    total += o.bytes;
+  }
   for (const o of fits) {
     entries.push({ key: `file:${o.rel}`, name: o.rel, mime: mimeFor(o.rel), folder: 'files', source: { kind: 'file', path: o.path } });
   }
@@ -345,6 +357,7 @@ export function packEntries(input: PackInput): DriveEntry[] {
   if (input.shots.length) contents.push(`${SHOTS_FOLDER}/ (${input.shots.length} image(s))`);
   if (fits.length) contents.push(`${FILES_FOLDER}/ (${fits.length} file(s))`);
   for (const o of tooBig) contents.push(`${FILES_FOLDER}/${o.rel} — skipped, ${Math.round(o.bytes / (1024 * 1024))} MB (over the 100 MB limit)`);
+  if (over) contents.push(`${FILES_FOLDER}/ — ${over} more file(s) skipped (over the ${MAX_FILES}-file, ${MAX_FILES_BYTES / (1024 * 1024)} MB limit)`);
   if (input.mrUrl) contents.push(`Merge request: ${input.mrUrl}`);
   entries.unshift(md('readme', '00 README', renderReadmeMd(input, contents)));
   return entries;

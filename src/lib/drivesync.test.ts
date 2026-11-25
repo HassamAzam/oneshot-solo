@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './test-scratch-home.js';
@@ -102,4 +102,16 @@ test('a handed-off journal reaches the pack: the README says so and lists the fi
   const readme = (packEntries(input)[0]!.source as { text: string }).text;
   assert.match(readme, /handed over for review/);
   assert.match(readme, /## Look at this before merging\n- GitLab says conflict/);
+});
+
+test('othersOf never follows a link out of artifacts/, to a file, a folder or itself', () => {
+  const iid = 8889;
+  const dir = mkdtempSync(join(tmpdir(), 'solo-art-'));
+  const outside = mkdtempSync(join(tmpdir(), 'solo-wt-'));
+  writeFileSync(join(outside, 'local_settings.py'), 'SECRET_KEY = "x"');
+  writeFileSync(join(dir, 'kept.txt'), 'x');
+  symlinkSync(outside, join(dir, 'worktree'));
+  symlinkSync(join(outside, 'local_settings.py'), join(dir, 'settings.py'));
+  symlinkSync(dir, join(dir, 'loop'));
+  assert.deepEqual(othersOf(dir, artifactFiles(dir, iid)).map((o) => o.rel), ['kept.txt']);
 });

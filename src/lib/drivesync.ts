@@ -22,7 +22,7 @@
  * and the run's outcome stands.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
 import { DRY_RUN, PROJECT_TARGET, artifactDir, artifactFiles, envOr, expandPath, runDir, type ArtifactFiles } from './config.js';
 import { EVALS_FILE, readEvals } from './evalsrecord.js';
@@ -74,7 +74,8 @@ function shotsOf(dir: string, cases: CaseRow[] | null): Shot[] {
  * already carries, by path relative to the dir, in name order: what the agents
  * wrote besides the contract's files (test data, timings, a recording). Skipped:
  * any path with a dotted segment (`.DS_Store`, `._x.png` resource forks from a
- * Mac), the named artifact files, and top-level screenshots (shotsOf has them).
+ * Mac), symbolic links (never followed), the named artifact files, and
+ * top-level screenshots (shotsOf has them).
  */
 export function othersOf(dir: string, files: ArtifactFiles): Array<{ rel: string; path: string; bytes: number }> {
   if (!existsSync(dir)) return [];
@@ -85,7 +86,11 @@ export function othersOf(dir: string, files: ArtifactFiles): Array<{ rel: string
       if (name.startsWith('.')) continue;
       const path = join(at, name);
       let st;
-      try { st = statSync(path); } catch { continue; }
+      // lstat, never stat: a link an agent left here would otherwise carry the
+      // worktree (seeded settings, node_modules) into the shared folder, and a
+      // link to its own folder would recurse.
+      try { st = lstatSync(path); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) { walk(path); continue; }
       if (!st.isFile()) continue;
       const top = at === dir;

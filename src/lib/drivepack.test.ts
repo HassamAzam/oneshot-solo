@@ -312,3 +312,14 @@ test('a handed-off run says so in the README and the index', () => {
   assert.match(md, /## Look at this before merging\n- 1 case\(s\) failed: C3/);
   assert.doesNotMatch(renderReadmeMd(base({ status: 'done', handedOff: true, mrIid: 9, handoffFindings: [] }), []), /Look at this/);
 });
+
+test('Files/ is capped at 200 files and 500 MB in all; the rest is named in the README as skipped', () => {
+  const many = Array.from({ length: 205 }, (_, i) => ({ rel: `f${String(i).padStart(3, '0')}.txt`, path: `/r/${i}`, bytes: 1 }));
+  const a = packEntries(base({ others: many }));
+  assert.equal(a.filter((e) => e.key.startsWith('file:')).length, 200);
+  assert.match((a[0]!.source as { text: string }).text, /- Files\/ — 5 more file\(s\) skipped \(over the 200-file, 500 MB limit\)/);
+  const heavy = Array.from({ length: 6 }, (_, i) => ({ rel: `v${i}.webm`, path: `/r/v${i}`, bytes: 90 * MB }));
+  const b = packEntries(base({ others: heavy }));
+  assert.equal(b.filter((e) => e.key.startsWith('file:')).length, 5, '5 × 90 MB fit under 500 MB, the sixth does not');
+  assert.match((b[0]!.source as { text: string }).text, /1 more file\(s\) skipped/);
+});
