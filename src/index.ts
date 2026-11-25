@@ -30,7 +30,7 @@ import { pidAlive } from './lib/journal.js';
 import { isReachable, netState, nextProbeDelayMs, probe } from './lib/reachability.js';
 import { quotaParked } from './lib/quota.js';
 import { log } from './lib/log.js';
-import { queued, takeQueued } from './lib/queue.js';
+import { queued, takeNext } from './lib/queue.js';
 import { checkDiskAlert } from './lib/diskalert.js';
 import { describe, scan } from './ticket/scan.js';
 import { runTicket } from './ticket/run.js';
@@ -184,7 +184,7 @@ async function tick(): Promise<void> {
   // queue then, it would fail to read the ticket and be gone. Below `--ticket`,
   // so a queued ticket can never displace the named one.
   if (!stopping && isReachable()) {
-    const q = takeQueued(running !== null);
+    const q = running === null ? takeNext() : null;
     if (q) {
       log.phase(`queued    #${q.iid} (from ${q.by})`);
       dispatch(q.iid, true);

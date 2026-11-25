@@ -1,12 +1,16 @@
 /**
- * The dashboard's hand-off to the conductor: `state/queue/<iid>.json`, one file
- * per ticket the operator asked for by number.
+ * The queue between Solo's two paths: `state/queue/<iid>.json`, one file per
+ * ticket waiting to be run.
  *
- * The dashboard never runs a ticket itself. It drops a file here; the
- * conductor's next tick takes the oldest one, when no run is live, and runs it
- * exactly as `npm start -- --ticket <iid>` would (src/index.ts). A file per
- * ticket rather than one list, so two writers never rewrite each other's
- * entries and asking twice for one ticket is the same file.
+ * Two writers put tickets here. The watcher (src/conductor/watcher.ts) queues
+ * every eligible labelled ticket (`by: 'label'`) and takes such an entry out
+ * again when its ticket stops being eligible; the operator queues a ticket by
+ * number from the board or the CLI (`by: 'dashboard' | 'cli'`). One reader
+ * takes them off: the worker (src/conductor/worker.ts), one at a time, head
+ * first. Operator requests form the first band and labelled tickets the
+ * second, each oldest first — an operator who names a ticket wants it next.
+ * A file per ticket rather than one list, so two writers never rewrite each
+ * other's entries and asking twice for one ticket is the same file.
  *
  * The conductor's liveness is its pid file, the same one a second `npm start`
  * refuses on; startConductor() launches it from the dashboard when that pid is
@@ -24,7 +28,14 @@ export const QUEUE_DIR: string = join(STATE, 'queue');
 /** Where a conductor started from the dashboard writes its output. */
 export const CONDUCTOR_LOG: string = join(STATE, 'conductor.log');
 
-export interface QueueEntry { iid: number; requestedAt: number; by: 'dashboard' | 'cli' }
+export interface QueueEntry { iid: number; requestedAt: number; by: 'dashboard' | 'cli' | 'label' }
+
+const SOURCES = new Set<QueueEntry['by']>(['dashboard', 'cli', 'label']);
+
+/** An operator's request (board or CLI), as against a ticket the watcher queued for its label. */
+export function isOperator(e: QueueEntry): boolean {
+  return e.by !== 'label';
+}
 
 const fileFor = (iid: number): string => join(QUEUE_DIR, `${iid}.json`);
 
@@ -36,14 +47,14 @@ const fileFor = (iid: number): string => join(QUEUE_DIR, `${iid}.json`);
 function read(iid: number): QueueEntry | null {
   try {
     const e = JSON.parse(readFileSync(fileFor(iid), 'utf8')) as Partial<QueueEntry>;
-    if (e.iid !== iid || typeof e.requestedAt !== 'number' || (e.by !== 'dashboard' && e.by !== 'cli')) return null;
+    if (e.iid !== iid || typeof e.requestedAt !== 'number' || !e.by || !SOURCES.has(e.by)) return null;
     return { iid, requestedAt: e.requestedAt, by: e.by };
   } catch {
     return null;
   }
 }
 
-/** Every queued ticket, oldest first. A malformed file is skipped, never fatal. */
+/** Every queued ticket in the order the worker takes them: operator band, then label band, each oldest first. A malformed file is skipped, never fatal. */
 export function queued(): QueueEntry[] {
   if (!existsSync(QUEUE_DIR)) return [];
   const out: QueueEntry[] = [];
@@ -52,25 +63,41 @@ export function queued(): QueueEntry[] {
     const e = m ? read(Number(m[1])) : null;
     if (e) out.push(e);
   }
-  return out.sort((a, b) => a.requestedAt - b.requestedAt);
+  return out.sort((a, b) => Number(isOperator(b)) - Number(isOperator(a)) || a.requestedAt - b.requestedAt);
+}
+
+/** Write an entry aside and rename it in, so a reader never sees half a file. */
+function write(entry: QueueEntry): void {
+  mkdirSync(QUEUE_DIR, { recursive: true });
+  const tmp = `${fileFor(entry.iid)}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(entry)}\n`);
+  renameSync(tmp, fileFor(entry.iid));
 }
 
 /**
  * Queue a ticket. Idempotent: a ticket already queued keeps its place and its
- * entry is returned. `requestedAt` is kept strictly increasing, so two requests
- * in one millisecond still come out in the order they were made.
+ * entry is returned — except that an operator's request for a ticket the
+ * watcher queued moves it into the operator band, as a new request. A label
+ * sighting never downgrades an operator's entry. `requestedAt` is kept
+ * strictly increasing, so two requests in one millisecond still come out in
+ * the order they were made.
  */
 export function enqueue(iid: number, by: QueueEntry['by'] = 'cli'): QueueEntry {
   const existing = read(iid);
-  if (existing) return existing;
+  if (existing && (isOperator(existing) || by === 'label')) return existing;
   const last = queued().reduce((m, e) => Math.max(m, e.requestedAt), 0);
   const entry: QueueEntry = { iid, requestedAt: Math.max(Date.now(), last + 1), by };
-  mkdirSync(QUEUE_DIR, { recursive: true });
-  // Written aside and renamed in, so the conductor never reads half a file.
-  const tmp = `${fileFor(iid)}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(entry)}\n`);
-  renameSync(tmp, fileFor(iid));
+  write(entry);
   return entry;
+}
+
+/**
+ * Put an entry taken off the queue back exactly as it was. Its old
+ * `requestedAt` returns it to the head of its band: the run it was taken for
+ * was interrupted, and it goes before anything queued since.
+ */
+export function requeue(entry: QueueEntry): void {
+  write(entry);
 }
 
 /** Remove a ticket from the queue. False when it was not queued. */
@@ -80,7 +107,7 @@ export function remove(iid: number): boolean {
   return true;
 }
 
-/** Take the oldest queued ticket off the queue, or null when it is empty. */
+/** Take the head of the queue off it, or null when it is empty. */
 export function dequeue(): QueueEntry | null {
   const next = queued()[0];
   if (!next) return null;
@@ -89,13 +116,12 @@ export function dequeue(): QueueEntry | null {
 }
 
 /**
- * What the conductor's tick dispatches from the queue: the oldest entry, taken
- * off it — or null, with the queue untouched, while a run is live. `inFlight`
- * is the conductor's own word (a run dispatched and not yet journalled); a
- * journal held by a live pid is the other, and the one every surface shows.
+ * What the worker takes next: the head of the queue, taken off it — or null,
+ * with the queue untouched, while a run journal is live (a `--ticket` run in
+ * another terminal holds the desk too).
  */
-export function takeQueued(inFlight = false): QueueEntry | null {
-  if (inFlight || !queued().length) return null;
+export function takeNext(): QueueEntry | null {
+  if (!queued().length) return null;
   if (allRuns().some((r) => r.live)) return null;
   return dequeue();
 }
