@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './test-scratch-home.js';
 import './test-project-env.js';
 import { artifactDir, artifactFiles, runDir } from './config.js';
-import { driveConfig, packInputFor, syncDrive } from './drivesync.js';
+import { driveConfig, othersOf, packInputFor, reportOf, syncDrive } from './drivesync.js';
 import { packEntries } from './drivepack.js';
 import type { RunJournal } from './journal.js';
 
@@ -41,8 +42,10 @@ test('packInputFor reads every Solo artifact the run left and nothing it did not
   assert.deepEqual(input.evals, { iid, rounds: [] });
   assert.deepEqual(input.shots, [{ file: 'C1-pass.png', path: join(dir, 'C1-pass.png'), caption: 'C1 — first (pass)', caseId: 'C1' }]);
   assert.equal(input.merged, true);
+  assert.deepEqual(input.others.map((o) => o.rel), ['notes.txt'], 'every other file goes to Files/; the resource fork does not');
+  assert.equal(input.evalsPath, join(runDir(iid), 'evals.json'));
   assert.deepEqual(packEntries(input).map((e) => e.key),
-    ['readme', 'ticket', 'plan', 'testcases', 'result', 'handoffs', 'evals', 'demo-pdf', 'shot:C1-pass.png']);
+    ['readme', 'ticket', 'plan', 'testcases', 'result', 'handoffs', 'evals', 'evals-raw', 'demo-pdf', 'shot:C1-pass.png', 'file:notes.txt']);
 });
 
 test('a malformed cases.json or result.json reads as absent rather than throwing', () => {
@@ -70,4 +73,35 @@ test('Drive is off, and a sync is a no-op, unless both the root and the credenti
   assert.ok(driveConfig()!.credentials.endsWith('/x.json') && !driveConfig()!.credentials.startsWith('~'));
   delete process.env.ONESHOT_GDRIVE_ROOT;
   delete process.env.ONESHOT_GDRIVE_CREDENTIALS;
+});
+
+test('othersOf skips dotfiles, the named artifacts and top-level screenshots, and walks subfolders', () => {
+  const iid = 8888;
+  const dir = mkdtempSync(join(tmpdir(), 'solo-art-'));
+  const f = artifactFiles(dir, iid);
+  for (const p of [f.plan, f.cases, f.ticket, f.result, f.ledger]) writeFileSync(p, 'x');
+  writeFileSync(join(dir, 'C1-pass.png'), 'png');
+  writeFileSync(join(dir, '._C1-pass.png'), 'fork');
+  writeFileSync(join(dir, 'test-data.json'), '{}');
+  writeFileSync(join(dir, '.DS_Store'), 'x');
+  mkdirSync(join(dir, 'sub', '.hidden'), { recursive: true });
+  writeFileSync(join(dir, 'sub', 'C9.png'), 'png');
+  writeFileSync(join(dir, 'sub', '.hidden', 'x.txt'), 'x');
+  const others = othersOf(dir, f);
+  assert.deepEqual(others.map((o) => o.rel), ['sub/C9.png', 'test-data.json']);
+  assert.equal(others[1]!.bytes, 2);
+  assert.equal(others[1]!.path, join(dir, 'test-data.json'));
+});
+
+test('a report that cannot be built leaves no report entry, and the pass goes on', () => {
+  // Nothing to report from: no journal on disk, no transcripts.
+  const iid = 43;
+  mkdirSync(artifactDir(iid), { recursive: true });
+  const input = packInputFor({ ...journal(iid), status: 'done', handedOff: true, handoffFindings: ['GitLab says conflict'] });
+  assert.equal(input.reportHtml, null);
+  assert.equal(input.handedOff, true);
+  assert.deepEqual(input.handoffFindings, ['GitLab says conflict']);
+  assert.ok(!packEntries(input).some((e) => e.key === 'report'));
+  // A renderer that throws is a warning and no report, never a failed pass.
+  assert.equal(reportOf(iid, () => { throw new Error('transcript too large'); }), null);
 });

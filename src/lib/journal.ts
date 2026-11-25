@@ -114,6 +114,7 @@ export interface DriveLedger {
   folderName?: string;
   folderUrl?: string;
   shotsFolderId?: string;
+  filesFolderId?: string;
   files: Record<string, { id: string; hash: string }>;
 }
 

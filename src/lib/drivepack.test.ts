@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
 import {
-  CASES_HEADER, GOOGLE_DOC, GOOGLE_SHEET, HARNESS, INDEX_HEADER, caseForShot, csvField, demoPdfHtml, findIndexRow, indexRow,
+  CASES_HEADER, GOOGLE_DOC, GOOGLE_SHEET, HARNESS, INDEX_HEADER, caseForShot, csvField, demoPdfHtml, findIndexRow, indexRow, mimeFor,
   indexStatus, packEntries, renderCasesCsv, renderEvalsMd, renderReadmeMd, renderResultMd, runStatusText, sameRow, shotCaption,
   ticketFolderName, type IndexInput, type PackInput,
 } from './drivepack.js';
@@ -13,6 +13,7 @@ const ISSUE = 'https://gitlab.arbisoft.com/arbisoft/erp/-/issues/9002';
 const base = (over: Partial<PackInput> = {}): PackInput => ({
   iid: 9002, title: 'Page titles', issueUrl: ISSUE, attempts: [],
   ticketMd: null, reproMd: null, designMd: null, planMd: null, cases: null, verifyMd: null, result: null, ledgerMd: null, evals: null, shots: [],
+  others: [], evalsPath: null, reportHtml: null,
   ...over,
 });
 
@@ -65,7 +66,7 @@ test('every Solo artifact maps to one named entry, in folder order, with screens
   const by = Object.fromEntries(entries.map((e) => [e.key, e]));
   assert.equal(by.testcases!.convertTo, GOOGLE_SHEET);
   assert.equal(by['demo-pdf']!.convertTo, undefined);
-  assert.ok(by['shot:C1-pass.png']!.inShots);
+  assert.equal(by['shot:C1-pass.png']!.folder, 'shots');
   const pdf = by['demo-pdf']!.source;
   assert.equal(pdf.kind, 'pdf');
   assert.deepEqual((pdf as { shots: unknown[] }).shots, shots);
@@ -262,4 +263,52 @@ test('a row read back as Sheets returns it compares equal to what was written', 
   assert.ok(sameRow(readBack, row));
   assert.ok(!sameRow([...readBack.slice(0, 2), 'blocked'], row));
   assert.ok(!sameRow(undefined, row));
+});
+
+const MB = 1024 * 1024;
+
+test('every other artifact goes into Files/, in the order given, with a media type from its extension', () => {
+  const entries = packEntries(base({ others: [
+    { rel: 'notes/timing-after.txt', path: '/r/notes/timing-after.txt', bytes: 10 },
+    { rel: 'test-data.json', path: '/r/test-data.json', bytes: 20 },
+  ] }));
+  const files = entries.filter((e) => e.key.startsWith('file:'));
+  assert.deepEqual(files.map((e) => [e.key, e.name, e.mime, e.folder]), [
+    ['file:notes/timing-after.txt', 'notes/timing-after.txt', 'text/plain', 'files'],
+    ['file:test-data.json', 'test-data.json', 'application/json', 'files'],
+  ]);
+  assert.equal(files[0]!.convertTo, undefined, 'uploaded as-is');
+  assert.deepEqual(files[1]!.source, { kind: 'file', path: '/r/test-data.json' });
+  assert.match((entries[0]!.source as { text: string }).text, /- Files\/ \(2 file\(s\)\)/);
+  assert.equal(mimeFor('clip.webm'), 'video/webm');
+  assert.equal(mimeFor('a.weird'), 'application/octet-stream');
+});
+
+test('a file over 100 MB is listed as skipped, not uploaded', () => {
+  const entries = packEntries(base({ others: [{ rel: 'big.webm', path: '/r/big.webm', bytes: 150 * MB }, { rel: 'ok.txt', path: '/r/ok.txt', bytes: 1 }] }));
+  assert.ok(!entries.some((e) => e.key === 'file:big.webm'));
+  assert.ok(entries.some((e) => e.key === 'file:ok.txt'));
+  assert.match((entries[0]!.source as { text: string }).text, /- Files\/big\.webm — skipped, 150 MB \(over the 100 MB limit\)/);
+});
+
+test('the raw evals and the run report are in the folder', () => {
+  const entries = packEntries(base({ evals: { iid: 9002, rounds: [] } as never, evalsPath: '/r/evals.json', reportHtml: '<html>report</html>' }));
+  const keys = entries.map((e) => e.key);
+  assert.ok(keys.indexOf('evals-raw') === keys.indexOf('evals') + 1, 'the raw record sits right after the rendered one');
+  const by = Object.fromEntries(entries.map((e) => [e.key, e]));
+  assert.deepEqual([by['evals-raw']!.name, by['evals-raw']!.mime, by['evals-raw']!.convertTo], ['09 Stage evals (raw).json', 'application/json', undefined]);
+  assert.deepEqual(by['evals-raw']!.source, { kind: 'file', path: '/r/evals.json' });
+  assert.deepEqual([by.report!.name, by.report!.mime, by.report!.convertTo], ['11 Run report.html', 'text/html', undefined]);
+  assert.deepEqual(by.report!.source, { kind: 'text', text: '<html>report</html>' });
+  assert.ok(!packEntries(base()).some((e) => e.key === 'report' || e.key === 'evals-raw'), 'neither when absent');
+});
+
+test('a handed-off run says so in the README and the index', () => {
+  assert.equal(runStatusText('done', false, 9, true), 'done — !9 handed over for review; merging is the team\'s call');
+  assert.equal(indexStatus('done', false, true), 'in review');
+  assert.equal(indexStatus('done', false), 'done');
+  const md = renderReadmeMd(base({ status: 'done', handedOff: true, mrIid: 9, handoffFindings: ['1 case(s) failed: C3'] }), []);
+  assert.match(md, /Run status: \*\*done — !9 handed over for review; merging is the team's call\*\*/);
+  assert.match(md, /## Look at this before merging\n- 1 case\(s\) failed: C3/);
+  assert.doesNotMatch(renderReadmeMd(base({ status: 'done', handedOff: true, mrIid: 9, handoffFindings: [] }), []), /Look at this/);
 });

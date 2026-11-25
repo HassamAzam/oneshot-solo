@@ -23,12 +23,13 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { DRY_RUN, PROJECT_TARGET, artifactDir, artifactFiles, envOr, expandPath, runDir } from './config.js';
-import { readEvals } from './evalsrecord.js';
+import { basename, join, relative, sep } from 'node:path';
+import { DRY_RUN, PROJECT_TARGET, artifactDir, artifactFiles, envOr, expandPath, runDir, type ArtifactFiles } from './config.js';
+import { EVALS_FILE, readEvals } from './evalsrecord.js';
+import { buildReportModel, renderHtml } from './report.js';
 import { Drive, DriveError } from './gdrive.js';
 import {
-  GOOGLE_SHEET, INDEX_HEADER, INDEX_NAME, SHOTS_FOLDER, demoPdfHtml, findIndexRow, indexRow, packEntries, sameRow,
+  FILES_FOLDER, GOOGLE_SHEET, INDEX_HEADER, INDEX_NAME, SHOTS_FOLDER, demoPdfHtml, findIndexRow, indexRow, packEntries, sameRow,
   shotCaption, ticketFolderName,
   type CaseRow, type DemoMeta, type DriveEntry, type PackInput, type Shot,
 } from './drivepack.js';
@@ -69,6 +70,49 @@ function shotsOf(dir: string, cases: CaseRow[] | null): Shot[] {
     .map((file) => ({ file, path: join(dir, file), ...shotCaption(file, cases) }));
 }
 
+/**
+ * Every file under the artifacts dir that no numbered entry or screenshot
+ * already carries, by path relative to the dir, in name order: what the agents
+ * wrote besides the contract's files (test data, timings, a recording). Skipped:
+ * any path with a dotted segment (`.DS_Store`, `._x.png` resource forks from a
+ * Mac), the named artifact files, and top-level screenshots (shotsOf has them).
+ */
+export function othersOf(dir: string, files: ArtifactFiles): Array<{ rel: string; path: string; bytes: number }> {
+  if (!existsSync(dir)) return [];
+  const named = new Set(Object.values(files).map((p) => basename(p)));
+  const out: Array<{ rel: string; path: string; bytes: number }> = [];
+  const walk = (at: string): void => {
+    for (const name of readdirSync(at)) {
+      if (name.startsWith('.')) continue;
+      const path = join(at, name);
+      let st;
+      try { st = statSync(path); } catch { continue; }
+      if (st.isDirectory()) { walk(path); continue; }
+      if (!st.isFile()) continue;
+      const top = at === dir;
+      if (top && (named.has(name) || SHOT_FILE.test(name))) continue;
+      out.push({ rel: relative(dir, path).split(sep).join('/'), path, bytes: st.size });
+    }
+  };
+  walk(dir);
+  return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+}
+
+const renderReport = (iid: number): string | null => {
+  const model = buildReportModel(runDir(iid));
+  return model ? renderHtml(model) : null;
+};
+
+/** The run's report page, or null when it cannot be built — never a reason to stop the pass. */
+export function reportOf(iid: number, render: (iid: number) => string | null = renderReport): string | null {
+  try {
+    return render(iid);
+  } catch (err) {
+    log.warn(`drive: run report for #${iid} not built`, { error: (err as Error).message.slice(0, 160) });
+    return null;
+  }
+}
+
 /** Every artifact the run left behind, read from `state/runs/<iid>/` for `packEntries`. */
 export function packInputFor(j: RunJournal): PackInput {
   const iid = j.iid;
@@ -99,6 +143,11 @@ export function packInputFor(j: RunJournal): PackInput {
     ledgerMd: readText(files.ledger),
     evals: evals && evals !== 'unreadable' ? evals : null,
     shots: shotsOf(dir, cases),
+    others: othersOf(dir, files),
+    evalsPath: existsSync(join(runDir(iid), EVALS_FILE)) ? join(runDir(iid), EVALS_FILE) : null,
+    reportHtml: reportOf(iid),
+    handedOff: j.handedOff,
+    handoffFindings: j.handoffFindings,
   };
 }
 
@@ -172,7 +221,7 @@ async function updateIndex(drive: Drive, root: string, j: RunJournal, ledger: Dr
     })).id;
   }
   const row = indexRow({
-    iid: j.iid, title: j.title, issueUrl: j.url, status: j.status, merged: j.merged,
+    iid: j.iid, title: j.title, issueUrl: j.url, status: j.status, merged: j.merged, handedOff: j.handedOff,
     attempts: j.phases ?? [], createdAt: j.createdAt, stoppedAt: j.stoppedAt,
     mrUrl: j.mrUrl, folderUrl: ledger.folderUrl, files: ledger.files,
   });
@@ -234,10 +283,14 @@ export async function syncDrive(iid: number): Promise<string | null> {
         const content = await bytesOf(e);
         if (!content) continue;
         let parent = ledger.folderId!;
-        if (e.inShots) {
+        if (e.folder === 'shots') {
           const shots = await ensureFolder(drive, parent, ledger.shotsFolderId, 'oneshotKey', 'shots', SHOTS_FOLDER);
           if (ledger.shotsFolderId !== shots.id) { ledger.shotsFolderId = shots.id; save(); }
           parent = shots.id;
+        } else if (e.folder === 'files') {
+          const files = await ensureFolder(drive, parent, ledger.filesFolderId, 'oneshotKey', 'files', FILES_FOLDER);
+          if (ledger.filesFolderId !== files.id) { ledger.filesFolderId = files.id; save(); }
+          parent = files.id;
         }
         const id = prev?.id ?? (await drive.findByProperty(parent, 'oneshotKey', e.key))?.id;
         const opts = { parent, name: e.name, mime: e.mime, convertTo: e.convertTo, props: { oneshotKey: e.key }, content };

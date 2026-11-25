@@ -31,6 +31,24 @@ export const GOOGLE_FOLDER = 'application/vnd.google-apps.folder';
 /** Subfolder the individual screenshots go into, so the top level stays a readable index. */
 export const SHOTS_FOLDER = 'Screenshots';
 
+/** Subfolder for every other file the run's agents wrote into its artifacts dir, uploaded as-is. */
+export const FILES_FOLDER = 'Files';
+
+/** A file in artifacts/ larger than this is named in the README as skipped rather than uploaded. */
+export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+
+const MIME: Record<string, string> = {
+  '.json': 'application/json', '.md': 'text/markdown', '.txt': 'text/plain', '.log': 'text/plain', '.csv': 'text/csv',
+  '.html': 'text/html', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webm': 'video/webm',
+  '.mp4': 'video/mp4', '.pdf': 'application/pdf',
+};
+
+/** The media type a file is uploaded as, by its extension. */
+export function mimeFor(name: string): string {
+  const m = /\.[^./]+$/.exec(name.toLowerCase());
+  return (m && MIME[m[0]]) || 'application/octet-stream';
+}
+
 /** How the README and the index name the harness that ran the ticket. */
 export const HARNESS = 'Oneshot Solo';
 
@@ -52,8 +70,8 @@ export interface DriveEntry {
   mime: string;
   /** Set to convert on upload into a native Google Doc or Sheet. */
   convertTo?: string;
-  /** Put the file in the screenshots subfolder rather than the ticket folder. */
-  inShots?: boolean;
+  /** Put the file in a subfolder of the ticket folder: Screenshots/ or Files/. */
+  folder?: 'shots' | 'files';
   source: EntrySource;
 }
 
@@ -94,6 +112,16 @@ export interface PackInput {
   ledgerMd: string | null;
   evals: EvalRecord | null;
   shots: Shot[];
+  /** Every other file in the artifacts dir (drivesync.ts othersOf), by path relative to it. */
+  others: Array<{ rel: string; path: string; bytes: number }>;
+  /** The run's evals.json, as written, when it exists. */
+  evalsPath: string | null;
+  /** The run report (src/lib/report.ts), rendered; null when it could not be built. */
+  reportHtml: string | null;
+  /** The run ended at the open MR, handed to the team. */
+  handedOff?: boolean;
+  /** What the hand-off's readiness check found. */
+  handoffFindings?: string[];
 }
 
 /**
@@ -174,9 +202,10 @@ export function renderEvalsMd(iid: number, title: string, e: EvalRecord): string
 }
 
 /** How the README and the index say the run ended. */
-export function runStatusText(status: string | undefined, merged: boolean | undefined, mrIid?: number): string {
+export function runStatusText(status: string | undefined, merged: boolean | undefined, mrIid?: number, handedOff?: boolean): string {
   if (status === 'done') {
     if (merged) return mrIid ? `done — merged !${mrIid}` : 'done — merged';
+    if (handedOff) return `done — ${mrIid ? `!${mrIid}` : 'the MR'} handed over for review; merging is the team's call`;
     return mrIid ? `done — !${mrIid} in review` : 'done — in review';
   }
   return status || 'running';
@@ -192,8 +221,9 @@ export function renderReadmeMd(input: PackInput, contents: string[]): string {
     `Run by: **${HARNESS}** — one orchestrator session per ticket, improvising the handoffs between its agents.`];
   if (input.mrUrl) out.push('', `Merge request: ${input.mrUrl}`);
   if (input.branch) out.push('', `Branch: \`${input.branch}\``);
-  out.push('', `Run status: **${runStatusText(input.status, input.merged, input.mrIid)}**`);
+  out.push('', `Run status: **${runStatusText(input.status, input.merged, input.mrIid, input.handedOff)}**`);
   if (input.blockedWhy) out.push('', `Stopped because: ${input.blockedWhy}`);
+  if (input.handoffFindings?.length) out.push('', '## Look at this before merging', ...input.handoffFindings.map((f) => `- ${f}`));
   if (contents.length) out.push('', '## In this folder', ...contents.map((c) => `- ${c}`));
   if (input.attempts.length) {
     out.push('', '## Attempts', '| Attempt | Outcome | Model | Turns | Handoffs | Finished |', '|---|---|---|---|---|---|',
@@ -291,6 +321,9 @@ export function packEntries(input: PackInput): DriveEntry[] {
   if (input.result) entries.push(md('result', '07 Result', renderResultMd(iid, title, input.result)));
   if (input.ledgerMd) entries.push(md('handoffs', '08 Handoffs', input.ledgerMd));
   if (input.evals) entries.push(md('evals', '09 Stage evals', renderEvalsMd(iid, title, input.evals)));
+  if (input.evalsPath) {
+    entries.push({ key: 'evals-raw', name: '09 Stage evals (raw).json', mime: 'application/json', source: { kind: 'file', path: input.evalsPath } });
+  }
   if (input.shots.length) {
     const summary = typeof input.result?.summary === 'string' ? input.result.summary : undefined;
     entries.push({
@@ -301,12 +334,22 @@ export function packEntries(input: PackInput): DriveEntry[] {
   for (const s of input.shots) {
     entries.push({
       key: `shot:${s.file}`, name: s.file, mime: s.file.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg',
-      inShots: true, source: { kind: 'file', path: s.path },
+      folder: 'shots', source: { kind: 'file', path: s.path },
     });
   }
+  if (input.reportHtml) {
+    entries.push({ key: 'report', name: '11 Run report.html', mime: 'text/html', source: { kind: 'text', text: input.reportHtml } });
+  }
+  const fits = input.others.filter((o) => o.bytes <= MAX_FILE_BYTES);
+  const tooBig = input.others.filter((o) => o.bytes > MAX_FILE_BYTES);
+  for (const o of fits) {
+    entries.push({ key: `file:${o.rel}`, name: o.rel, mime: mimeFor(o.rel), folder: 'files', source: { kind: 'file', path: o.path } });
+  }
 
-  const contents = entries.filter((e) => !e.inShots).map((e) => e.name);
+  const contents = entries.filter((e) => !e.folder).map((e) => e.name);
   if (input.shots.length) contents.push(`${SHOTS_FOLDER}/ (${input.shots.length} image(s))`);
+  if (fits.length) contents.push(`${FILES_FOLDER}/ (${fits.length} file(s))`);
+  for (const o of tooBig) contents.push(`${FILES_FOLDER}/${o.rel} — skipped, ${Math.round(o.bytes / (1024 * 1024))} MB (over the 100 MB limit)`);
   if (input.mrUrl) contents.push(`Merge request: ${input.mrUrl}`);
   entries.unshift(md('readme', '00 README', renderReadmeMd(input, contents)));
   return entries;
@@ -336,6 +379,7 @@ export interface IndexInput {
   issueUrl: string;
   status?: string;
   merged?: boolean;
+  handedOff?: boolean;
   attempts: PhaseRecord[];
   createdAt?: number;
   stoppedAt?: number;
@@ -349,8 +393,8 @@ export interface IndexInput {
  * The status a reader of the index wants, from the journal's. `done` without a
  * merge is a run that finished short of merging (the MR handed over for review).
  */
-export function indexStatus(status: string | undefined, merged?: boolean): string {
-  if (status === 'done') return merged ? 'merged' : 'done';
+export function indexStatus(status: string | undefined, merged?: boolean, handedOff?: boolean): string {
+  if (status === 'done') return merged ? 'merged' : handedOff ? 'in review' : 'done';
   return status || 'running';
 }
 
@@ -385,7 +429,7 @@ export function indexRow(input: IndexInput): string[] {
   return [
     link(input.issueUrl, String(input.iid)),
     text(input.title),
-    text(indexStatus(input.status, input.merged)),
+    text(indexStatus(input.status, input.merged, input.handedOff)),
     text(last ? `solo · attempt ${last.lap}` : 'solo'),
     text(utcStamp(latest || undefined)),
     cellLink(doc('plan'), 'Plan'),
