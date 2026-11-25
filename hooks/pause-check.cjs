@@ -27,7 +27,7 @@ try {
     C.deny(
       `Oneshot is paused (state/${paused.file}). Side-effectful tools are denied. ` +
       (paused.human
-        ? 'A human set this switch; it will not clear on its own. '
+        ? 'A person, or the conductor after a machine error, set this switch; it will not clear on its own. '
         : 'This is a machine-set park that clears itself. ') +
       'Do not retry. Stop now and write a short summary of what you completed ' +
       'and what remains — anything you already wrote to disk is the handoff.',

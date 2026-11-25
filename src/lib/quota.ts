@@ -150,8 +150,9 @@ export function quotaParked(): QuotaPark | null {
  * in the future is ignored rather than trusted — a park that has already
  * expired would send the next session straight back into the wall.
  *
- * Written to its own file, never state/PAUSE: nothing automatic may ever create
- * or clear the human kill switch.
+ * Written to its own file, never state/PAUSE: a quota park clears itself, and
+ * state/PAUSE never does. PAUSE is set by a person, or by the conductor after
+ * a machine error (src/lib/pause.ts), and only a person clears it.
  */
 export function parkForQuota(reason: string, resetMs?: number): void {
   const now = Date.now();

@@ -226,12 +226,26 @@ expect_deny  "a Jest test reached through a symlink (realpath escape)" \
 echo
 echo "pause-check"
 mkdir -p "$ROOT/state"
+# The hooks read $ONESHOT_HOME/state, which here is this checkout's real
+# state/. A PAUSE already there is a live one — the operator's, or the
+# conductor's after a machine error, with its reason — and doctor runs this
+# script: keep it aside for this block and put it back, whatever happens.
+SAVED_PAUSE=""
+if [ -f "$ROOT/state/PAUSE" ]; then
+    SAVED_PAUSE="$(mktemp)"
+    cp -p "$ROOT/state/PAUSE" "$SAVED_PAUSE"
+    trap 'mv -f "$SAVED_PAUSE" "$ROOT/state/PAUSE"' EXIT
+fi
 touch "$ROOT/state/PAUSE"
 expect_deny  "Bash while paused"       pause-check.cjs "$(bash_payload 'npm test')"
 expect_deny  "Write while paused"      pause-check.cjs "$(write_payload "$ONESHOT_WORKTREE/x.py")"
 expect_allow "Read while paused"       pause-check.cjs '{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}'
 rm -f "$ROOT/state/PAUSE"
 expect_allow "Bash when not paused"    pause-check.cjs "$(bash_payload 'npm test')"
+if [ -n "$SAVED_PAUSE" ]; then
+    mv -f "$SAVED_PAUSE" "$ROOT/state/PAUSE"
+    trap - EXIT
+fi
 
 echo
 echo "mr-gate"
