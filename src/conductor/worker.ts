@@ -135,7 +135,13 @@ export async function workerLoop(ctl: WorkerControl, deps: WorkerDeps = REAL): P
       else if (lastHeld) log.info('worker free again — taking from the queue');
       lastHeld = why;
     }
-    const took = await workOnce(deps, ctl, streak);
+    let took: 'idle' | number = 'idle';
+    try {
+      took = await workOnce(deps, ctl, streak);
+    } catch (err) {
+      // The worker never dies of one bad take: say it, wait a tick, try again.
+      log.error('worker take failed (worker continues)', { error: (err as Error)?.message ?? String(err) });
+    }
     if (ctl.once) return;
     if (took === 'idle') await ctl.nap(TICK_MS);
   }

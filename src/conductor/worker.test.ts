@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import '../lib/test-project-env.js';
 import '../lib/test-scratch-home.js';
-import { workOnce, type WorkerDeps, type WorkerControl } from './worker.js';
+import { workOnce, workerLoop, type WorkerDeps, type WorkerControl } from './worker.js';
 import type { QueueEntry } from '../lib/queue.js';
 import type { RunTicketResult } from '../ticket/run.js';
 import type { RunJournal } from '../lib/journal.js';
@@ -125,4 +125,11 @@ test('two API-error blocks in a row pause the worker; anything in between resets
   assert.match(String(paused[0]![1]), /^two tickets in a row were blocked by an API error — check the machine: the API refused the session: prompt is too long$/);
   assert.ok(inARow.calls.some(([k]) => k === 'alert'));
   assert.equal(s2.n, 0);
+});
+
+test('a take that throws is logged and the loop carries on', async () => {
+  let takes = 0; let stops = 0;
+  const { deps } = fake([], { takeNext: () => { takes += 1; if (takes === 1) throw new Error('EACCES state/queue'); return null; } });
+  await workerLoop({ stopping: () => (stops += 1) > 3, nap: async () => {} }, deps);
+  assert.ok(takes >= 2, 'the loop went on after the throw');
 });

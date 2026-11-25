@@ -1,16 +1,22 @@
 /**
  * Oneshot Solo entry point. `npm start`.
  *
- * The conductor is code, never a model: it boots, then ticks. A tick probes
- * GitLab, honours the pause and quota switches, takes a ticket the operator
- * queued from the dashboard (state/queue/, src/lib/queue.ts) or else scans the
- * entry label, and dispatches ONE ticket when no run is live (spec §5.1). The
- * run is not awaited — the loop keeps ticking and logging while it works — and
- * there is only ever one, because one desk runs one ticket on one port.
+ * The conductor is code, never a model, and it runs two paths in one process
+ * (spec 2026-11-24):
  *
- *   npm start                     watch the board, one ticket at a time
- *   npm start -- --once           one tick; waits for the run it dispatched
- *   npm start -- --ticket <iid>   run exactly that ticket, then exit
+ * - the WATCHER (src/conductor/watcher.ts) ticks: it probes GitLab, reads the
+ *   board, and queues every eligible ticket carrying the entry label into
+ *   state/queue/ (src/lib/queue.ts), taking an entry out again when its
+ *   ticket stops qualifying. It never runs anything, and pause and quota do
+ *   not stop it — queueing is not claiming.
+ * - the WORKER (src/conductor/worker.ts) takes the queue's head — an
+ *   operator's request from the board first, then labelled tickets, each
+ *   oldest first — and runs it to its end: the hand-off at the open MR, or a
+ *   block. Then the next. One ticket at a time, because the worker awaits it.
+ *
+ *   npm start                     both paths, until a signal
+ *   npm start -- --once           one watcher tick, then one worker take, awaited
+ *   npm start -- --ticket <iid>   run exactly that ticket, then exit (no queue)
  *
  * One conductor per checkout: state/conductor.pid holds its pid, and a second
  * start refuses while that pid is alive.
@@ -19,7 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  DRY_RUN, PAUSE, PID_FILE, ROOT, RUNS, TICK_MS, WORK_REPO,
+  DRY_RUN, PID_FILE, ROOT, RUNS, TICK_MS, WORK_REPO,
   appPort, auditAuth, pathSources, pickupLabel, projectConfig, repoIdentity, seedFrom, sessionModel, superpowersPath,
 } from './lib/config.js';
 import { resolveToken, setupHint } from './lib/token.js';
@@ -27,13 +33,16 @@ import { checkIdentity, describeIdentity, recheckIdentity } from './lib/identity
 import { checkoutFindings, identityFindings, relaxRepoChecks, repoCheckOverrideNotice } from './lib/repocheck.js';
 import { ensureClaudeDir } from './lib/claudedir.js';
 import { pidAlive } from './lib/journal.js';
-import { isReachable, netState, nextProbeDelayMs, probe } from './lib/reachability.js';
+import { netState, nextProbeDelayMs, probe } from './lib/reachability.js';
 import { quotaParked } from './lib/quota.js';
 import { log } from './lib/log.js';
-import { queued, takeNext } from './lib/queue.js';
+import { queued } from './lib/queue.js';
+import { pauseReason } from './lib/pause.js';
 import { checkDiskAlert } from './lib/diskalert.js';
-import { describe, scan } from './ticket/scan.js';
+import { describe } from './ticket/scan.js';
 import { runTicket } from './ticket/run.js';
+import { watchOnce } from './conductor/watcher.js';
+import { workerLoop } from './conductor/worker.js';
 
 /** `--ticket <iid>`: run exactly that ticket and exit. Null when absent or malformed (main refuses a malformed one). */
 const ticketGiven = process.argv.includes('--ticket');
@@ -45,8 +54,8 @@ const ticketArg = (() => {
 })();
 
 /**
- * One tick, then exit after the run it dispatched. `--ticket` is always one
- * pass: ticking again would re-claim a ticket its own run just finished.
+ * One watcher tick and one worker take, then exit. `--ticket` is always one
+ * pass: running again would re-claim a ticket its own run just finished.
  */
 const once = process.argv.includes('--once') || ticketArg !== null;
 
@@ -58,19 +67,19 @@ const once = process.argv.includes('--once') || ticketArg !== null;
 const aborter = new AbortController();
 let stopping = false;
 
-/** The run in flight, if any — the in-process truth for "is a run live". */
-let running: Promise<void> | null = null;
-let runningIid: number | null = null;
-
-/** Set while the tick loop is asleep, so a signal does not wait out the tick. */
-let wake: (() => void) | null = null;
-
-function nap(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => { wake = null; resolve(); }, ms);
-    wake = () => { clearTimeout(timer); wake = null; resolve(); };
-  });
+/** A nap something else can cut short: a signal, or the watcher waking the worker. */
+function napper(): { nap(ms: number): Promise<void>; wake(): void } {
+  let waker: (() => void) | null = null;
+  return {
+    nap: (ms) => new Promise((resolve) => {
+      const timer = setTimeout(() => { waker = null; resolve(); }, ms);
+      waker = () => { clearTimeout(timer); waker = null; resolve(); };
+    }),
+    wake: () => { if (waker) waker(); },
+  };
 }
+const watcherNap = napper();
+const workerNap = napper();
 
 /** TICK_MS ordinarily; backed off along the breaker's ladder while GitLab is unreachable. */
 function tickDelayMs(): number {
@@ -149,17 +158,40 @@ async function banner(): Promise<void> {
   const idc = await checkIdentity();
   log.info(describeIdentity(idc));
   if (idc.warning) log.warn(idc.warning);
-  if (DRY_RUN) log.warn('DRY_RUN is on — GitLab writes and merges are refused');
+  if (DRY_RUN) log.warn('DRY_RUN is on — GitLab writes are refused');
+  if (process.env.ONESHOT_MERGE !== undefined) log.warn('ONESHOT_MERGE is set and ignored: Solo never merges — the run stops at the open MR');
 }
 
-async function tick(): Promise<void> {
+/** The watcher's tick: the machine's health, then the board into the queue. */
+async function watcherTick(): Promise<void> {
   await checkDiskAlert();
   const net = await probe();
   const idc = await recheckIdentity(net.state === 'ok');
   if (idc?.username) log.info(describeIdentity(idc));
+  const t = await watchOnce();
+  const waiting = queued();
+  log.info(`tick  ${describe(t.result)}  queue ${waiting.length}${waiting.length ? ` (next #${waiting[0]!.iid})` : ''}`);
+  for (const s of t.result.skipped) log.info(`skip       #${s.iid}  ${s.why}`);
+  if (t.enqueued.length) workerNap.wake();
+}
 
-  if (existsSync(PAUSE)) {
-    log.warn('paused (state/PAUSE) — not claiming');
+async function watcherLoop(): Promise<void> {
+  while (!stopping) {
+    try {
+      await watcherTick();
+    } catch (err) {
+      log.error('watcher tick failed (watcher continues)', { error: (err as Error).message });
+    }
+    if (once) return;
+    await watcherNap.nap(tickDelayMs());
+  }
+}
+
+/** `--ticket <iid>`: the one path that runs a named ticket and nothing else. */
+async function single(iid: number): Promise<void> {
+  const paused = pauseReason();
+  if (paused) {
+    log.warn(`paused (state/PAUSE): ${paused} — not claiming`);
     return;
   }
   const park = quotaParked();
@@ -168,64 +200,9 @@ async function tick(): Promise<void> {
     log.warn(`parked after a subscription usage limit (${whose}) until ${new Date(park.until).toLocaleTimeString()} — not claiming`);
     return;
   }
-
-  // The one awaited path: it exists to run exactly one ticket and exit.
-  if (ticketArg !== null) {
-    log.phase(`targeting #${ticketArg}`);
-    // Naming the ticket is the operator's say-so: it bypasses the blocked cooldown.
-    log.info(`#${ticketArg} ended ${(await runTicket(ticketArg, { signal: aborter.signal, force: true })).status}`);
-    return;
-  }
-
-  // A ticket typed into the dashboard goes before the board, and runs exactly
-  // as `--ticket` would: the operator named it, so no Loop label is needed and
-  // the blocked cooldown does not apply. Never while a run is live — it waits —
-  // and not while GitLab is unreachable, when the scan holds too: taken off the
-  // queue then, it would fail to read the ticket and be gone. Below `--ticket`,
-  // so a queued ticket can never displace the named one.
-  if (!stopping && isReachable()) {
-    const q = running === null ? takeNext() : null;
-    if (q) {
-      log.phase(`queued    #${q.iid} (from ${q.by})`);
-      dispatch(q.iid, true);
-      return;
-    }
-    const next = queued()[0];
-    if (next) log.info(`queued #${next.iid} waits for the current run`);
-  }
-
-  const result = await scan();
-  log.info(`tick  ${describe(result)}${runningIid !== null ? `  (in flight: #${runningIid})` : ''}`);
-  for (const s of result.skipped) log.info(`skip       #${s.iid}  ${s.why}`);
-  if (running || stopping || !result.candidates.length) return;
-  dispatch(result.candidates[0]!.iid, false);
-}
-
-/**
- * Start a run, dispatched and not awaited: the loop keeps ticking while it
- * works. `force` is the operator's say-so (a queued ticket), as for `--ticket`.
- */
-function dispatch(iid: number, force: boolean): void {
-  runningIid = iid;
-  running = runTicket(iid, { signal: aborter.signal, force })
-    .then((r) => log.info(`#${iid} ended ${r.status}`))
-    .catch((err: Error) => log.error(`#${iid} run threw`, { error: err.message }))
-    .finally(() => { running = null; runningIid = null; });
-}
-
-/**
- * Wait out the run in flight. The shutdown signal has already reached its
- * session, so this is the session unwinding and the journal being written —
- * not the ticket finishing.
- */
-async function drain(): Promise<void> {
-  if (!running) return;
-  const iid = runningIid;
-  log.warn(`waiting on #${iid} to wind up`);
-  const progress = setInterval(() => log.info(`still winding up #${iid}`), 15_000);
-  progress.unref();
-  await running;
-  clearInterval(progress);
+  log.phase(`targeting #${iid}`);
+  // Naming the ticket is the operator's say-so: it bypasses the blocked cooldown.
+  log.info(`#${iid} ended ${(await runTicket(iid, { signal: aborter.signal, force: true })).status}`);
 }
 
 async function main(): Promise<void> {
@@ -249,36 +226,41 @@ async function main(): Promise<void> {
 
   await banner();
   log.banner(ticketArg !== null ? `Single run: ticket #${ticketArg}.`
-    : once ? 'Single pass, then exit.' : `Watching every ${TICK_MS / 1000}s. Ctrl-C to stop.`);
+    : once ? 'One watcher tick and one worker take, then exit.' : `Watching every ${TICK_MS / 1000}s; the worker runs one ticket at a time. Ctrl-C to stop.`);
 
   // First signal: stop claiming, withdraw the session (it ends `aborted`,
-  // resumable), and wait for the run to wind up. Second signal: the operator
-  // has decided the wait is not worth it.
+  // resumable, and the worker puts its ticket back at the head of the queue),
+  // and wait for both paths to wind up. Second signal: the operator has
+  // decided the wait is not worth it.
   const shutdown = (sig: string): void => {
     if (stopping) {
-      log.error(`${sig} again — hard exit${runningIid !== null ? `, #${runningIid} abandoned mid-run` : ''}`);
+      log.error(`${sig} again — hard exit; a run in flight is abandoned mid-run`);
       process.exit(1);
     }
     stopping = true;
-    log.warn(`${sig} — no longer claiming${runningIid !== null ? `; letting #${runningIid} wind up` : ''}`);
+    log.warn(`${sig} — no longer claiming; letting the run in flight, if any, wind up`);
     aborter.abort();
-    if (wake) wake();
+    watcherNap.wake();
+    workerNap.wake();
+    const progress = setInterval(() => log.info('still winding up'), 15_000);
+    progress.unref();
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  // A signal wakes the nap; the loop condition, not another tick, is what sees it.
-  while (!stopping) {
+  if (ticketArg !== null) {
     try {
-      await tick();
+      await single(ticketArg);
     } catch (err) {
-      log.error('tick failed', { error: (err as Error).message });
+      log.error('run failed', { error: (err as Error).message });
     }
-    if (once) break;
-    await nap(tickDelayMs());
+  } else {
+    // --once: one tick queues the board first, so the one take sees it.
+    const watcher = watcherLoop();
+    if (once) await watcher;
+    const worker = workerLoop({ stopping: () => stopping, nap: (ms) => workerNap.nap(ms), signal: aborter.signal, once });
+    await Promise.all([watcher, worker]);
   }
-
-  await drain();
   process.exit(0);
 }
 
