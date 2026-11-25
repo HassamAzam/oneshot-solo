@@ -145,11 +145,11 @@ export interface RunJournal {
   handoffFindings?: string[];
   /** Set when the run was blocked because the API refused the session (src/ticket/session.ts classifyApiError). */
   stoppedBy?: 'api-error';
-  /** A comeback: the run id of the earlier run of this ticket that this run carries on from. */
+  /** Old runs only (comebacks were retired 2026-11-24): the run id this run carried on from. Read, never written. */
   continues?: string;
-  /** A comeback: how the earlier run ended — its blocked reason, or `finished`. */
+  /** Old runs only: how the earlier run ended. Read, never written. */
   earlier?: string;
-  /** A comeback: how many of the ledger's entries were carried from the earlier run; the rest are this run's. */
+  /** Old runs only: how many ledger entries were carried from the earlier run. Read, never written. */
   earlierEntries?: number;
   phases: PhaseRecord[];
   /** The ticket's Drive folder as last synced; absent until the first pass. */

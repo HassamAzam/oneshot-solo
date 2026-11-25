@@ -131,36 +131,17 @@ export function routingLines(report: string, max = DEFAULT_ROUTING_LINES): strin
   return routed(report, max).kept;
 }
 
-const ENDED_CLEANLY = 'finished';
-
-/** The run a ticket came back from: how it ended (`finished`, or why it stopped) and how many of the ledger's entries are its. */
-export interface EarlierRun { how: string; entries: number }
-
-/** The line a digest puts where the earlier run's entries end. */
-function earlierMark(earlier: EarlierRun): string {
-  const how = oneLine(earlier.how).trim();
-  return how === ENDED_CLEANLY ? '— the earlier run finished here; its MR is open —' : `— the earlier run ended here: ${how} —`;
-}
-
 /**
  * The text a later session starts from: each handoff with the lines that
  * matter, then what is on disk and on the branch. Empty when there is no
- * handoff to report, so a fresh ticket gets no preamble.
- *
- * When the ticket came back from an earlier run, one line marks where that
- * run's entries end — after the last of them, or before the first entry when
- * none was carried. The mark sits in place rather than at the end because the
- * digest is rebuilt for every attempt: once this run has made handoffs of its
- * own, a session has to see that they come after the earlier run's end, or it
- * would start the comeback over.
+ * handoff to report, so a fresh ticket gets no preamble. Every handoff in it
+ * is this run's own: a run starts from scratch, so there is no earlier run to
+ * mark (src/ticket/run.ts).
  */
-export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; commits: string[] }, earlier?: EarlierRun): string {
+export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; commits: string[] }): string {
   if (entries.length === 0) return '';
-  const mark = earlier ? earlierMark(earlier) : undefined;
-  const carried = earlier && Number.isFinite(earlier.entries) ? Math.min(Math.max(0, earlier.entries), entries.length) : 0;
   const lines = ['## Handoffs so far'];
-  entries.forEach((e, at) => {
-    if (mark !== undefined && at === carried) lines.push(mark);
+  entries.forEach((e) => {
     lines.push(`${e.n}. ${e.agent} — ${oneLine(e.description)} — ${e.status}`);
     const { kept, dropped } = routed(e.report, DEFAULT_ROUTING_LINES);
     const detail = [
@@ -170,7 +151,6 @@ export function digestOf(entries: LedgerEntry[], disk: { artifacts: string[]; co
     ];
     for (const line of detail) lines.push(`   ${line}`);
   });
-  if (mark !== undefined && carried === entries.length) lines.push(mark);
   lines.push(`On disk: ${disk.artifacts.length > 0 ? disk.artifacts.join(', ') : 'nothing yet'}`);
   lines.push(`Commits on the branch: ${disk.commits.length > 0 ? disk.commits.join(', ') : 'none'}`);
   lines.push('Carry on from here by your rules.');
@@ -185,8 +165,8 @@ export function readLedger(file: string): LedgerEntry[] {
 /** The run's artifacts in the order the digest lists them; the ticket file is always there and says nothing. */
 const DIGEST_ARTIFACTS: Array<keyof ArtifactFiles> = ['repro', 'design', 'plan', 'cases', 'verify', 'result', 'ledger'];
 
-/** Where a run's digest is read from, and the earlier run of the ticket when this run carries on from one. */
-export interface DigestSource { artifactsDir: string; iid: number; worktree: string; base: string; earlier?: EarlierRun }
+/** Where a run's digest is read from. */
+export interface DigestSource { artifactsDir: string; iid: number; worktree: string; base: string }
 
 /**
  * The digest of a run as its files stand at the moment of the call: the
@@ -202,7 +182,7 @@ export function runDigest(source: DigestSource): string {
   if (entries.length === 0) return '';
   const artifacts = DIGEST_ARTIFACTS.map((k) => files[k]).filter((f) => existsSync(f)).map((f) => basename(f));
   const commits = gitFacts(source.worktree, source.base).commitsSince(`origin/${source.base}`);
-  return digestOf(entries, { artifacts, commits }, source.earlier);
+  return digestOf(entries, { artifacts, commits });
 }
 
 /** What git says about the worktree. Every answer is empty when git cannot give it. */

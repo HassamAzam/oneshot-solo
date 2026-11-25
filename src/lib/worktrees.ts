@@ -370,6 +370,18 @@ export function deleteLocalBranch(branch: string): boolean {
   }
 }
 
+/**
+ * Whether a branch of this name already exists — locally in WORK_REPO, or on
+ * GitLab. A fresh run must not land on it (src/ticket/run.ts leaseFor): its
+ * commits are an earlier run's, and a push onto a remote branch the new run
+ * did not start from is refused. False on any error: "cannot tell" costs at
+ * worst a branch named without its stamp, which a refused push then reports.
+ */
+export function branchExists(branch: string): boolean {
+  try { git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]); return true; } catch { /* not local */ }
+  try { git(['ls-remote', '--exit-code', '--heads', 'origin', branch]); return true; } catch { return false; }
+}
+
 /** Remove the worktree. The BRANCH is deliberately left alone — it is pushed work. */
 export function reapWorktree(worktree: string, runId: string): void {
   if (!existsSync(worktree)) return;

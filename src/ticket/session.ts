@@ -41,7 +41,7 @@ import {
   type OrchestratorResult, type TicketResult,
 } from './types.js';
 import { hooksFor } from './hooks.js';
-import { gitFacts, handoffHooks, readLedger, runDigest, type EarlierRun, type HandoffHooks } from './handoffs.js';
+import { gitFacts, handoffHooks, readLedger, runDigest, type HandoffHooks } from './handoffs.js';
 import { evalLines, gradeGit, gradeHandoff } from './evals.js';
 import { appendRound } from '../lib/evalsrecord.js';
 import { agentFacts, firstMessage, orchestratorPrompt, stageAgents, type PromptContext } from './prompt.js';
@@ -57,8 +57,6 @@ export interface SessionInput {
   previousAttempt: boolean;
   /** The digest of the ledger as it stood when this attempt started: what the first message carries. */
   digest?: string;
-  /** The run this one carries on from, when the ticket came back; every digest of this run marks where it ended. */
-  earlier?: EarlierRun;
   /**
    * External cancellation, kept from runPhase. An abort through it is the
    * conductor withdrawing the session, which reports `aborted` — never a
@@ -481,7 +479,7 @@ export async function runSessionWith(start: typeof query, input: SessionInput): 
     facts: (agentType) => agentFacts(c, agentType),
     // Rendered when it is asked for: after a compaction the session needs the
     // handoffs it has made in this attempt, which no digest from before it holds.
-    digest: () => runDigest({ artifactsDir: artifactDir(iid), iid, worktree: input.worktree, base: projectConfig().branches.base, earlier: input.earlier }),
+    digest: () => runDigest({ artifactsDir: artifactDir(iid), iid, worktree: input.worktree, base: projectConfig().branches.base }),
     cfg: projectConfig().agents,
     git: gitFacts(input.worktree, projectConfig().branches.base),
     ledgerPath,

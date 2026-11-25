@@ -13,36 +13,36 @@
  * artifacts dir, so the ticket file is rewritten before every attempt. Every
  * attempt also starts from a digest of the handoff ledger — what was dispatched,
  * what came back, what is on disk and on the branch — so an infra retry, or a
- * session with nothing to resume, knows what already happened. A ticket that
- * comes back after an earlier run stopped (blocked, or done with its MR still
- * open) re-attaches that run's branch; its archived artifacts are copied into
- * the new run so it carries on rather than starting over. A merged ticket is
- * not a comeback: it gets a fresh branch and nothing is carried.
+ * session with nothing to resume, knows what already happened.
+ *
+ * Every new run starts from scratch. A ticket that comes back after an earlier
+ * run ended — blocked, or handed off and re-labelled — gets a fresh branch cut
+ * from base and empty artifacts; the earlier run's branch and MR are left as
+ * they are, and whatever the ticket says about them is background for the
+ * agents to read (prompt.ts FRESH_START_RULE). Only the same run, interrupted
+ * (aborted, or its conductor died), resumes where it was.
  */
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import {
-  cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync,
-} from 'node:fs';
-import { basename, join } from 'node:path';
-import {
-  PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, runDir, sessionModel,
+  PROJECT_TARGET, operatorName, appPort, artifactDir, artifactFiles, projectConfig, sessionModel,
 } from '../lib/config.js';
-import { addIssueNote, deleteIssueNote, getIssue, getMergeRequest, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
+import { addIssueNote, deleteIssueNote, getIssue, issueUrl, resolvedProjectId } from '../lib/gitlab.js';
 import { claimNoteBody, foreignOwner, settleMs, type Claim } from '../lib/claims.js';
 import {
   archiveRun, ensureRunDirs, pidAlive, readJournal, recordPhase, transcriptPath, updateJournal, writeJournal,
   type HandoffRecord, type OrchestratorUsage, type RunJournal, type TokenCount,
 } from '../lib/journal.js';
 import { attemptTelemetry, fmtDuration, fmtTokens } from '../lib/telemetry.js';
-import { deleteLocalBranch, detachTrackedClaude, leaseWorktree, reapWorktree, type Lease } from '../lib/worktrees.js';
+import { branchExists, detachTrackedClaude, leaseWorktree, reapWorktree, type Lease } from '../lib/worktrees.js';
 import { assertComposed, ensureClaudeDir } from '../lib/claudedir.js';
 import { startRunApp } from '../lib/appserver.js';
 import { syncDrive } from '../lib/drivesync.js';
 import { fetchTicket } from '../lib/ticket.js';
 import { branchFor, newRunId, worktreeName } from '../lib/ids.js';
-import { appendRound, readEvals } from '../lib/evalsrecord.js';
 import { log } from '../lib/log.js';
 import { runSession, type SessionInput, type SessionOutput } from './session.js';
-import { readLedger, runDigest, type DigestSource, type EarlierRun } from './handoffs.js';
+import { runDigest, type DigestSource } from './handoffs.js';
 import { ticketFileText } from './prompt.js';
 import { classify, type Outcome } from './outcome.js';
 import { finish } from './finish.js';
@@ -75,7 +75,7 @@ export interface AttemptPrep {
 }
 
 const digestSource = (ctx: AttemptContext): DigestSource =>
-  ({ artifactsDir: artifactDir(ctx.iid), iid: ctx.iid, worktree: ctx.worktree, base: projectConfig().branches.base, earlier: ctx.earlier });
+  ({ artifactsDir: artifactDir(ctx.iid), iid: ctx.iid, worktree: ctx.worktree, base: projectConfig().branches.base });
 
 const REAL_PREP: AttemptPrep = {
   writeTicket: (ctx) => {
@@ -241,24 +241,15 @@ function oneLine(err: unknown): string {
   return (lines.find((l) => /^(fatal|error):/i.test(l)) ?? lines[0] ?? 'unknown error').slice(0, 300);
 }
 
-/** What GitLab says of a merge request now; 'unknown' when it could not be asked. */
-export type MrState = 'merged' | 'opened' | 'closed' | 'unknown';
-
 export interface LeaseDeps {
   leaseWorktree: typeof leaseWorktree;
   reapWorktree: typeof reapWorktree;
-  deleteLocalBranch: typeof deleteLocalBranch;
   exists: (path: string) => boolean;
-  mrState: (mrIid: number) => Promise<MrState>;
+  /** Whether a branch of that name exists locally or on GitLab. */
+  branchExists: (branch: string) => boolean;
 }
 
-async function mrState(mrIid: number): Promise<MrState> {
-  const res = await getMergeRequest(mrIid).catch(() => null);
-  const state = res?.ok ? res.data?.state : undefined;
-  return state === 'merged' || state === 'opened' || state === 'closed' ? state : 'unknown';
-}
-
-const REAL_LEASE: LeaseDeps = { leaseWorktree, reapWorktree, deleteLocalBranch, exists: existsSync, mrState };
+const REAL_LEASE: LeaseDeps = { leaseWorktree, reapWorktree, exists: existsSync, branchExists };
 
 /** `<branch>-<the run id's first 6 after "r-">`: a name no earlier run of the ticket used. */
 function suffixed(branch: string, runId: string): string {
@@ -266,143 +257,30 @@ function suffixed(branch: string, runId: string): string {
 }
 
 /**
- * The worktree and branch a claim runs in. The worktree outlives its run
- * (spec §5.4), and it holds the ticket's branch, so:
+ * The worktree and branch a claim runs in.
  *
- * - The previous run's MR MERGED — the journal says so, or GitLab does (a
- *   person merged it in `merge.mode: manual`): its branch is history. The old
- *   worktree is reaped, the local branch deleted (best effort), and a fresh
- *   lease is cut from base under `<title's branch>-<run id stamp>` — always a
- *   new name, because GitLab may not have removed the merged remote branch
- *   (protected, or the removal failed) and a push onto it would be refused as
- *   non-fast-forward. A ticket that comes back must never continue on merged
- *   commits.
- * - A resumed run, or a ticket that came back while its worktree still exists,
- *   re-attaches through leaseWorktree under the recorded branch and worktree
- *   name, so it is re-seeded and its identity re-pinned like any lease.
- *   (`git worktree add` would refuse the branch while that worktree has it.)
- * - Otherwise a fresh lease from base on the title's branch.
+ * - A resumed run is the same run, interrupted: it re-attaches through
+ *   leaseWorktree under its recorded branch and worktree name, so it is
+ *   re-seeded and its identity re-pinned like any lease.
+ * - Any other claim starts from scratch. The earlier run's worktree, if it is
+ *   still on disk, is reaped (its branch is kept, locally and on GitLab — it is
+ *   pushed work under an MR the team may still be reading), and a fresh lease
+ *   is cut from base on the title's branch — run-stamped whenever an earlier
+ *   run exists or a branch of that name already exists here or on GitLab, so a
+ *   new run never lands on old commits and a push is never refused as
+ *   non-fast-forward.
  */
 export async function leaseFor(
   iid: number, runId: string, title: string, existing: RunJournal | null, resuming: boolean, deps: LeaseDeps = REAL_LEASE,
 ): Promise<Lease> {
+  if (resuming && existing?.branch) {
+    return deps.leaseWorktree(runId, existing.branch, existing.worktree ? basename(existing.worktree) : worktreeName(iid, runId));
+  }
+  if (existing?.worktree && deps.exists(existing.worktree)) deps.reapWorktree(existing.worktree, existing.runId);
   const titled = branchFor(projectConfig().branches.prefix, iid, title);
-  const wasMerged = !resuming && !!existing
-    && (existing.merged === true || (existing.mrIid ? (await deps.mrState(existing.mrIid)) === 'merged' : false));
-  if (existing && wasMerged) {
-    if (existing.worktree) deps.reapWorktree(existing.worktree, existing.runId);
-    deps.deleteLocalBranch(existing.branch ?? titled);
-    const branch = suffixed(titled, runId);
-    log.info(`#${iid} was merged by run ${existing.runId} — cutting a fresh branch ${branch} from base`);
-    return deps.leaseWorktree(runId, branch, worktreeName(iid, runId));
-  }
-  const recorded = existing?.worktree && existing.branch && deps.exists(existing.worktree) ? existing.worktree : null;
-  const branch = (resuming || recorded) && existing?.branch ? existing.branch : titled;
-  return deps.leaseWorktree(runId, branch, recorded ? basename(recorded) : worktreeName(iid, runId));
-}
-
-/**
- * A comeback: a fresh claim on a ticket an earlier run left behind, whose lease
- * re-attached that run's branch. A resume keeps its own run directory, and a
- * merged ticket is leased a newly stamped branch, so neither is one.
- */
-export function isComeback(existing: RunJournal | null, resuming: boolean, lease: { branch: string }): boolean {
-  return !!existing && !resuming && !!existing.branch && lease.branch === existing.branch;
-}
-
-/** How the earlier run ended, as the digest tells it: `finished`, its blocked reason, or its bare status. */
-export function earlierOf(existing: RunJournal): string {
-  if (existing.status === 'done') return 'finished';
-  return typeof existing.blockedWhy === 'string' && existing.blockedWhy.trim() ? existing.blockedWhy : existing.status;
-}
-
-/**
- * Copy an archived run's artifacts — notes, ledger, screenshots, its result
- * file — into the new run's artifacts dir. False when there was nothing to copy
- * or the copy failed; the run then starts clean.
- *
- * The earlier result file lands as `<iid>-result.prev.json`, never under the
- * name result assembly reads: a comeback that ends without writing its own
- * would otherwise be assembled from the earlier run's summary, MR and open
- * findings, and be gated on stale data instead of on the missing file.
- *
- * The earlier ticket file is not carried at all. Every attempt writes the
- * ticket as it is now, and a copy from last time, sitting under the same name,
- * would stand in for a write that failed: the agents would read the old ticket
- * and nothing would say so.
- *
- * The copy goes to a directory beside the artifacts dir first and is moved in
- * only once it is whole, so a copy that fails part-way leaves the new run's
- * artifacts as they were.
- */
-export function carryForward(archived: string | null, iid: number): boolean {
-  if (!archived) return false;
-  const from = join(archived, 'artifacts');
-  if (!existsSync(from)) return false;
-  const dest = artifactDir(iid);
-  const staging = `${dest}.carry-${process.pid}`;
-  const names = artifactFiles(dest, iid);
-  const resultName = basename(names.result);
-  const ticketName = basename(names.ticket);
-  const moved: string[] = [];
-  try {
-    rmSync(staging, { recursive: true, force: true });
-    cpSync(from, staging, { recursive: true });
-    mkdirSync(dest, { recursive: true });
-    for (const name of readdirSync(staging)) {
-      if (name === ticketName) continue;
-      const target = join(dest, name === resultName ? resultName.replace(/\.json$/, '.prev.json') : name);
-      renameSync(join(staging, name), target);
-      moved.push(target);
-    }
-    return true;
-  } catch (err) {
-    for (const target of moved) rmSync(target, { recursive: true, force: true });
-    log.warn(`#${iid} could not carry the earlier run's artifacts forward`, { error: (err as Error)?.message ?? String(err) });
-    return false;
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
-}
-
-/**
- * The earlier run a journal says its run carries on from, or undefined when it
- * is not a comeback. A conductor that restarts and resumes the run reads the
- * boundary back from here, so the digest keeps its mark.
- */
-export function earlierRunOf(j: RunJournal): EarlierRun | undefined {
-  if (typeof j.earlier !== 'string') return undefined;
-  return { how: j.earlier, entries: Number.isInteger(j.earlierEntries) ? j.earlierEntries! : 0 };
-}
-
-/** The earlier run's eval rounds join the new run's record, marked as the earlier run's. */
-function carryEvals(archived: string | null, iid: number): void {
-  if (!archived) return;
-  const rec = readEvals(archived);
-  if (!rec || rec === 'unreadable') return;
-  try {
-    for (const round of rec.rounds) appendRound(runDir(iid), iid, { ...round, earlier: true });
-  } catch (err) {
-    log.warn(`#${iid} could not carry the earlier run's eval rounds`, { error: oneLine(err) });
-  }
-}
-
-/**
- * Carry an earlier run's artifacts into the new run and put on record what was
- * carried: the run it continues, how that run ended, and how many ledger
- * entries are that run's — counted now, before this run appends its own.
- * Undefined, with nothing recorded, when there was nothing to carry.
- */
-export function recordComeback(existing: RunJournal, archived: string | null, iid: number): EarlierRun | undefined {
-  if (!carryForward(archived, iid)) {
-    log.info(`#${iid} came back on run ${existing.runId}'s branch with nothing carried from it — starting clean`);
-    return undefined;
-  }
-  const earlier: EarlierRun = { how: earlierOf(existing), entries: readLedger(artifactFiles(artifactDir(iid), iid).ledger).length };
-  carryEvals(archived, iid);
-  updateJournal(iid, { continues: existing.runId, earlier: earlier.how, earlierEntries: earlier.entries });
-  log.info(`#${iid} carries on from run ${existing.runId} (${earlier.how.replace(/\s+/g, ' ').slice(0, 120)}), ${earlier.entries} handoff(s) on its ledger`);
-  return earlier;
+  const branch = existing || deps.branchExists(titled) ? suffixed(titled, runId) : titled;
+  if (branch !== titled) log.info(`#${iid} starts from scratch on ${branch}, cut from base`);
+  return deps.leaseWorktree(runId, branch, worktreeName(iid, runId));
 }
 
 /** The latest session id the journal recorded, for resuming its conversation. */
@@ -424,8 +302,8 @@ const REAL_CLAIM: ClaimDeps = {
 
 export type ClaimResult =
   | { refused: string }
-  | { runId: string; resuming: true; existing: RunJournal; archived: null }
-  | { runId: string; resuming: false; existing: RunJournal | null; archived: string | null };
+  | { runId: string; resuming: true; existing: RunJournal }
+  | { runId: string; resuming: false; existing: RunJournal | null };
 
 /**
  * The claim: this desk's journal, then the ticket's own notes.
@@ -459,10 +337,10 @@ export async function claimTicket(
       phases: existing.phases.map((p) => (p.status === 'running' ? { ...p, status: 'aborted' as const } : p)),
     });
     log.phase(`#${iid} resuming run ${existing.runId} at attempt ${existing.phases.length}  ${title.slice(0, 60)}`);
-    return { runId: existing.runId, resuming: true, existing, archived: null };
+    return { runId: existing.runId, resuming: true, existing };
   }
   const runId = newRunId();
-  const archived = existing ? archiveRun(iid, existing.runId) : null;
+  if (existing) archiveRun(iid, existing.runId);
   writeJournal({ runId, iid, project: PROJECT_TARGET, title, url: issueUrl(iid), createdAt: Date.now(), status: 'claimed', pid: process.pid, phases: [] });
   log.phase(`#${iid} claimed as run ${runId}  ${title.slice(0, 60)}`);
   const posted = await deps.addIssueNote(iid, claimNoteBody(runId, operatorName()));
@@ -474,7 +352,7 @@ export async function claimTicket(
     updateJournal(iid, { status: 'aborted', stoppedAt: Date.now() });
     return { refused: `claimed by run ${settled.claim.runId} (another conductor) within the settle window — stood down` };
   }
-  return { runId, resuming: false, existing, archived };
+  return { runId, resuming: false, existing };
 }
 
 /**
@@ -484,13 +362,8 @@ export async function claimTicket(
  * then ends `aborted` and stays resumable. `opts.force` is `--ticket`: it
  * bypasses the blocked cooldown (decideClaim).
  *
- * A fresh claim archives the earlier run's directory. When the lease
- * re-attaches that run's branch (isComeback), the archived artifacts are
- * carried into the new run, the journal records which run it `continues`, how
- * that one ended and how many ledger entries are its, and every attempt's
- * digest marks where it ended — so the orchestrator carries on from the
- * earlier run's notes as well as its commits. A run resumed after its
- * conductor died reads the same record back from its journal.
+ * A fresh claim archives the earlier run's directory and starts from scratch
+ * (leaseFor); nothing of the earlier run is carried into this one.
  */
 export async function runTicket(iid: number, opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<RunJournal['status']> {
   const issue = await getIssue(iid);
@@ -504,7 +377,7 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     log.warn(`#${iid} not claimed: ${claimed.refused}`);
     return readJournal(iid)?.status ?? 'aborted';
   }
-  const { runId, resuming, existing, archived } = claimed;
+  const { runId, resuming, existing } = claimed;
 
   try {
     const ticket = await fetchTicket(iid);
@@ -527,17 +400,11 @@ export async function runTicket(iid: number, opts: { signal?: AbortSignal; force
     // Compiles while the model plans; a failure here is a slower run, not a broken one.
     startRunApp({ iid, runId, worktree: lease.worktree, port });
 
-    // A resumed run reads what it carries on from back from its own journal;
-    // a ticket that has just come back carries it now and records it.
-    let earlier: EarlierRun | undefined;
-    if (resuming) earlier = earlierRunOf(existing);
-    else if (existing && isComeback(existing, resuming, lease)) earlier = recordComeback(existing, archived, iid);
-
     // Asked once, for mr-gate and the GitLab server's one-entry allowlist. When GitLab cannot
     // answer, mr-gate holds the MR writes to the path and the server runs without an allowlist.
     const projectId = (await resolvedProjectId()) ?? undefined;
     const out = await attemptLoop(
-      { iid, runId, ticket, worktree: lease.worktree, branch, port, signal: opts.signal, resume: resuming ? lastSessionId(existing) : undefined, projectId, earlier },
+      { iid, runId, ticket, worktree: lease.worktree, branch, port, signal: opts.signal, resume: resuming ? lastSessionId(existing) : undefined, projectId },
       runSession,
       resuming ? existing.phases.length : 0,
     );

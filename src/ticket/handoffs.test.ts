@@ -40,10 +40,9 @@ test('routingLines keeps the lines the rules read and nothing else', () => {
   assert.equal(routingLines(report, 3).length, 3);
 });
 
-test('the digest lists every handoff, what is on disk, and how an earlier run ended', () => {
+test('the digest lists every handoff and what is on disk, and marks no earlier run', () => {
   const prose: LedgerEntry = { ...e2, n: 3, agent: 'frontend-agent', description: 'plan step 2', report: 'I changed the component and it looks right.' };
-  const d = digestOf([e1, e2, prose], { artifacts: ['412-design.md', '412-plan.md'], commits: ['a1b2c3d step 1: add field'] },
-    { how: 'step 2 failed twice: could not: no such model', entries: 2 });
+  const d = digestOf([e1, e2, prose], { artifacts: ['412-design.md', '412-plan.md'], commits: ['a1b2c3d step 1: add field'] });
   assert.equal(d, [
     '## Handoffs so far',
     '1. solo-design — design the change — completed',
@@ -55,7 +54,6 @@ test('the digest lists every handoff, what is on disk, and how an earlier run en
     '   git: a1b2c3d step 1: add field',
     '   git: 2 files changed',
     '   reviewers: backend-reviewer-agent, spec-conformance-agent',
-    '— the earlier run ended here: step 2 failed twice: could not: no such model —',
     '3. frontend-agent — plan step 2 — completed',
     '   (no routing lines in its report)',
     '   git: a1b2c3d step 1: add field',
@@ -65,8 +63,7 @@ test('the digest lists every handoff, what is on disk, and how an earlier run en
     'Commits on the branch: a1b2c3d step 1: add field',
     'Carry on from here by your rules.',
   ].join('\n'));
-  assert.ok(digestOf([e1], { artifacts: [], commits: [] }, { how: 'finished', entries: 1 })
-    .includes('   assumed: the cut-off is month end\n— the earlier run finished here; its MR is open —\nOn disk: nothing yet'));
+  assert.ok(!d.split('\n').some((l) => l.startsWith('— the earlier run')), 'every run starts from scratch: there is no earlier run to mark');
   assert.ok(digestOf([e1], { artifacts: [], commits: [] }).includes('On disk: nothing yet\nCommits on the branch: none\nCarry on'));
   assert.equal(digestOf([], { artifacts: [], commits: [] }), '');
 });
@@ -282,8 +279,6 @@ test('runDigest reads the ledger, the artifacts on disk and the branch as they s
   assert.ok(later.includes('2. backend-agent — plan step 1 — completed'));
   assert.ok(later.includes('On disk: 412-design.md, 412-plan.md, 412-handoffs.md'));
   assert.match(later, /Commits on the branch: [0-9a-f]{7,} step 1: add field\n/);
-  const cameBack = runDigest({ ...source, earlier: { how: 'finished', entries: 1 } });
-  assert.ok(cameBack.includes('— the earlier run finished here; its MR is open —\n2. backend-agent — plan step 1 — completed'));
 });
 
 const steps = (n: number): string[] => Array.from({ length: n }, (_, i) => `step ${i + 1} | ${i % 2 ? 'frontend' : 'backend'} | Step number ${i + 1}`);
@@ -315,26 +310,6 @@ test('routingLines caps the other kinds where it did, and a step past the cap is
   const report = ['wrote: /art/412-plan.md', 'assumed: a', 'assumed: b', 'assumed: c', 'step 1 | backend | One', 'migrations: no', 'step 2 | frontend | Two'].join('\n');
   assert.deepEqual(routingLines(report, 3), ['wrote: /art/412-plan.md', 'assumed: a', 'assumed: b', 'step 1 | backend | One', 'step 2 | frontend | Two']);
   assert.deepEqual(routingLines(report, 0), ['step 1 | backend | One', 'step 2 | frontend | Two']);
-});
-
-test('the digest marks where the earlier run\'s entries end: before the first, between, or after the last', () => {
-  const lines = (entries: number, how = 'needs a schema decision') => digestOf([e1, e2], { artifacts: [], commits: [] }, { how, entries }).split('\n');
-  const mark = '— the earlier run ended here: needs a schema decision —';
-  assert.equal(lines(0)[1], mark, 'nothing was carried: every handoff is this run\'s');
-  assert.equal(lines(0)[2], '1. solo-design — design the change — completed');
-  assert.equal(lines(1)[4], mark);
-  assert.equal(lines(1)[5], '2. backend-agent — plan step 1 — completed');
-  const all = lines(2);
-  assert.equal(all[all.indexOf('On disk: nothing yet') - 1], mark, 'every handoff was the earlier run\'s');
-  assert.deepEqual(lines(7), all, 'a count past the end of the ledger marks its end');
-  for (const n of [0, 1, 2]) assert.equal(lines(n).filter((l) => l.startsWith('— the earlier run')).length, 1);
-  assert.ok(!digestOf([e1, e2], { artifacts: [], commits: [] }).includes('the earlier run'), 'no earlier run: no mark');
-  assert.ok(!lines(1).some((l) => l.startsWith('The earlier run')), 'the trailing sentence is gone');
-});
-
-test('how the earlier run ended is put on one line of the digest', () => {
-  const d = digestOf([e1], { artifacts: [], commits: [] }, { how: 'worktree: fatal: not a git repository\n  (or any of the parent directories)\n', entries: 1 });
-  assert.ok(d.split('\n').includes('— the earlier run ended here: worktree: fatal: not a git repository (or any of the parent directories) —'));
 });
 
 test('a grade\'s lines ride the facts: after the git lines, in the entry and in what the orchestrator reads', () => {
