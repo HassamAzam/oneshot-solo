@@ -1,14 +1,16 @@
 # Handoff — running Oneshot Solo
 
-Takes a GitLab ticket from `Loop` to a merged (or reviewable) MR with nobody watching: one
-conductor, one orchestrator session per ticket that hands the work to agents. The run ends at the merge; deploying stays a
-person's job. [README.md](README.md) explains the design; this page is how to operate it.
+Takes a GitLab ticket from `Loop` to an open MR, handed to the team for review, with nobody
+watching: one conductor whose watcher queues labelled tickets and whose worker runs them one
+at a time, one orchestrator session per ticket that hands the work to agents. The run ends
+at the open MR; merging and deploying stay a person's job. [README.md](README.md) explains the design; this page is how to operate it.
 
 ## Standing authorization
 
 A ticket labelled `Loop` is the operator's instruction to run it. A run writes to GitLab —
-the branch, the MR, labels and a note — and with `merge.mode: "auto"` it merges into the
-base branch. Labelling the ticket is the consent to all of that: `Loop` is the consent.
+the branch, the MR, labels and a note. It never merges: the run ends when the MR is open,
+the ticket `In Review`. Labelling the ticket is the consent to all of that: `Loop` is the
+consent.
 Whoever operates Solo, a person or an agent working from this page, preflights with
 `npm run doctor`, launches, and reports; no menu of options goes to anyone first.
 
@@ -47,19 +49,20 @@ at `Needs Human` is not one of those: read the ticket note, fix the cause, carry
 ```sh
 npm start                        # watch the board; one ticket at a time
 npm start -- --ticket 8420       # exactly this ticket, then exit
-npm start -- --once              # one tick, wait for what it dispatched, exit
+npm start -- --once              # one watcher tick, one worker take, awaited, exit
 ```
 
-Label a ticket `Loop` and the next tick (≤ 60 s) claims it, unless it carries `Merged`,
+Label a ticket `Loop` and the next watcher tick (≤ 60 s) queues it, and the worker runs it
+when it reaches the head of the queue (one ticket at a time), unless it carries `Merged`,
 `In Review` or `Needs Human`, is assigned to someone other than this desk's GitLab user, was
 blocked less than 30 minutes ago, or `ONESHOT_PICKUP_LABEL` is set and the ticket does not
 also carry that label. One conductor per checkout: a second `npm start`
 refuses while `state/conductor.pid` is alive.
 
 Or with no command at all: `npm run dashboard`, type the ticket number into the box at the
-top and press **Run**. That queues it (`state/queue/<iid>.json`), and the conductor's next tick
-runs it exactly as `--ticket` would — no `Loop` label needed — before anything on the board,
-one at a time, never while a run is live. The page says whether the conductor is running and
+top and press **Run**. That queues it (`state/queue/<iid>.json`), and the worker runs it
+exactly as `--ticket` would — no `Loop` label needed — ahead of the labelled tickets in the
+queue, one at a time, never while a run is live. The page says whether the conductor is running and
 starts it when it is not (detached, output in `state/conductor.log`; stop it with
 `kill $(cat state/conductor.pid)`). The run in flight is listed first, marked `● running`.
 
@@ -80,9 +83,9 @@ handoff that started, in order, with its brief, its report and how it ended — 
 `<iid>-result.json` (written by `solo-mr`) and screenshots.
 Each attempt's page has a **Sessions** table with one row per session, orchestrator and
 handoffs, and a handoff row opens to its brief and report.
-The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — not merged:
-<why>", or "Oneshot stopped: **<why>**". Under `merge.mode: "manual"` the why reads
-"merge.mode is manual — auto would have merged" or "… — auto would refuse: <the reasons>".
+The ticket note says how it ended: "Oneshot Solo is done with this ticket: !N is ready for
+review…" (with **Look at this before merging** when the readiness check found something),
+or "Oneshot stopped: **<why>**".
 
 ## The three things that stop a run
 
@@ -91,40 +94,32 @@ The ticket note says how it ended: "Oneshot merged !N", "Oneshot opened !N — n
 | `Needs Human` on the ticket, journal `blocked` | the orchestrator finished `blocked` with an agent's own line as the reason, hit `[ACTION REQUIRED]`, ran out of turns without an MR, or the machinery failed twice | read the note's reason, fix it (ticket text, environment, config), then swap `Needs Human` back for `Loop` or `npm start -- --ticket <iid>` |
 | `parked after a subscription usage limit until …` in the log; `state/PAUSE-QUOTA` | the subscription hit its limit; the run ended `aborted` | nothing. It clears at the reset time and the ticket resumes from its journal on the next tick |
 | `GitLab unreachable — network breaker OPEN`, then `tick  holding — network …` in the log; `state/PAUSE-NETWORK` | GitLab unreachable — almost always the VPN | reconnect. The breaker probes with backoff and resumes by itself |
+| `worker paused (state/PAUSE): the API refused the session: …` in the log, a `paused` alert | the API refused a session for a reason that is the machine's or the account's — an outdated Claude Code (`claude_code_version_too_old`), a refused login, billing — or two tickets in a row were blocked by an API error | fix the machine (update Claude Code, sign in), then `rm state/PAUSE`; the ticket that was running is at the head of the queue and resumes |
 
 Your own brakes: `touch state/PAUSE` and Ctrl-C. A pause stops claiming, and in a run in
 flight it denies every tool with side effects: the agent at work reports that it could not
 go on, the orchestrator tries it once more and then finishes `blocked`, and the ticket lands
 on `Needs Human`. `rm state/PAUSE` lets the conductor claim again but does not restart that
-run; send the ticket back to `Loop` and it carries on from its ledger. Ctrl-C once withdraws
-the session, which ends `aborted` and is resumable with `--ticket`; twice exits now, and the
+run; send the ticket back to `Loop` and it runs again from scratch. Ctrl-C once withdraws
+the session, which ends `aborted`, and puts its ticket back at the head of the queue; twice exits now, and the
 run is resumed on the next boot.
-`npm run reap` removes worktrees whose MR merged.
+A handed-off run removes its own worktree; `npm run reap` removes the rest whose MR merged.
 
 ## Sending a ticket back
 
-Swap `Needs Human` or `In Review` for `Loop` and the ticket carries on from its earlier run
-rather than starting over. The conductor copies the
-earlier run's artifacts into the new run: design, plan, cases, the ledger and screenshots,
-and the earlier result file under the name `<iid>-result.prev.json`, so it can never be
-read as the new run's result. The earlier ticket file is not copied: the conductor writes
-it again from the ticket as it is now. The new journal records `continues` (the earlier run
-id), `earlier` (how it ended) and `earlierEntries` (how many ledger entries are the earlier
-run's), and the orchestrator starts from a digest of the ledger with a line marking where
-the earlier run ended.
-
-What it does first depends on how that run ended. A run that stopped on a handoff's own
-line — a `verdict: not-reproduced`, a `could not:` — has that handoff dispatched again,
-because sending the ticket back is the answer to it: edit the ticket first if the reason
-was the ticket. Otherwise the last handoff is dispatched again unless its report, or for an
-implement step its `git:` lines, show it finished. A run that had finished starts again at
-review. A ticket whose earlier merge request was merged starts fresh, with a new branch and
-nothing carried.
+Swap `Needs Human` or `In Review` for `Loop` and the ticket runs again **from scratch**: a
+fresh branch cut from the base branch (stamped with the run id when an earlier run or a
+branch of that name exists), empty artifacts, and no digest of the earlier run. The earlier
+run's branch and MR are left as they are; close the old MR yourself if the new one replaces
+it. Whatever the ticket's description or comments say about earlier work — an MR, a branch —
+is background the agents may read, never work they continue, so edit the ticket first if
+the reason it came back is in it. Only the same run, interrupted (Ctrl-C, a quota park, a
+dead conductor), resumes where it was.
 
 ## The first live run
 
-No ticket has run live on the orchestrator yet. `config/project.json` carries
-`merge.mode: "auto"`, so a run whose gate passes merges itself, with no person in between.
+No ticket has run live on the orchestrator yet. A run never merges: it ends at the open MR,
+`In Review`, and the team merges on GitLab.
 Pick a small ticket for the first one, then read it against the checklist below:
 
 ```sh
@@ -152,11 +147,13 @@ Check, on that page and the ticket:
       shows no `unresolved`; an unresolved grade is under **Eval notes** on the MR and the
       ticket note, and the row's findings open under the handoff on the run page.
 - [ ] **MR post-check clean** — the MR targets the base branch, its title has no
-      `feat:`-style prefix, its description carries `[closes <issue url>]`, and it is not a
-      draft. A problem here is named in the ticket note.
-- [ ] **Merge gate verdict** — the ticket note says what the gate decided: "Oneshot merged
-      !N", or "Oneshot opened !N — not merged: <the reason>". A refusal names every problem
-      the conductor found; read each one against the run.
+      `feat:`-style prefix, and its description carries `[closes <issue url>]`. A problem
+      here is named in the ticket note. Draft or not is left as the session opened it.
+- [ ] **Hand-off** — the ticket is `In Review` without the entry label, and the note reads
+      "Oneshot Solo is done with this ticket: !N is ready for review…"; anything under
+      **Look at this before merging** is a finding to read against the run. The run's
+      Django and webpack are gone, and so is its worktree (unless the log says commits were
+      not on GitLab).
 
 ## If the orchestrator probe fails
 
@@ -184,7 +181,7 @@ it means:
 | `brainstorming was not preloaded into the agent` | the agent did not recite the skill file's first and last heading. Check that `.claude/skills/brainstorming` links into the plugin directory (the conductor re-composes `.claude` at boot) |
 | `agent facts did not reach the agent` | the agent did not give back the marker the conductor injected as it started, so an agent in a run would start without the run's facts or its report contract. Check the SubagentStart callback in `src/ticket/hooks.ts`; the line carries what the agent answered |
 | `after-facts did not reach the orchestrator` | the orchestrator's result did not carry the marker handed back with the agent's report, so in a run it would see no `git:` or `reviewers:` line and read every implement step as failed. Check the PostToolUse callback on the dispatch tool in `src/ticket/hooks.ts` |
-| `the ledger entry was not written from the dispatch's response` | the scratch ledger does not hold exactly one `completed` entry for the probe agent with a report: the dispatch tool's response is no longer in the shape `src/ticket/handoffs.ts` reads, or a refused dispatch was recorded. A finished run could not be confirmed from such a ledger, and would not merge |
+| `the ledger entry was not written from the dispatch's response` | the scratch ledger does not hold exactly one `completed` entry for the probe agent with a report: the dispatch tool's response is no longer in the shape `src/ticket/handoffs.ts` reads, or a refused dispatch was recorded. A finished run could not be confirmed from such a ledger, and its hand-off note would say so |
 | `the transcript paths were not named` | the hook payloads did not carry the session's or the agent's transcript path, or the file is not on disk, so every row of the Sessions table would be an estimate (`~`) |
 | `a dispatch outside the roster was not refused` | the allowlist or the guard let an unlisted agent through, or the probe never tried |
 | `no structured result` | the orchestrator settled without its structured result |
@@ -205,8 +202,8 @@ the session. A dispatch to it would fail mid-run.
 - **Orchestrator probe:** passed all 15 lines on this desk on 2026-11-11 (CLI 2.1.296), the
   four that exercise the callbacks around a handoff among them. No ticket has run live on
   the orchestrator yet.
-- **`merge.mode` is `"auto"`** in `config/project.json`: a run whose gate passes merges
-  itself.
+- **The run ends at the open MR** (2026-11-24): Solo never merges; `In Review`, a complete
+  note, the app and worktree freed. `ONESHOT_MERGE` and `merge.mode` are gone.
 - **The first live run** is the ticket number typed into the dashboard, or
   `npm start -- --ticket <small iid>`. Read it against the checklist under *The first live
   run*, above.

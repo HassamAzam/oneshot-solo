@@ -2,26 +2,30 @@
 
 One conductor. One label. One session per ticket.
 
-Oneshot Solo takes a GitLab ticket labelled `Loop` and ships it. The conductor is plain
-code and never a model: it claims the ticket, cuts a worktree from your clone, and starts
-**one** Claude session, the *orchestrator*. The orchestrator does no work itself. It hands
+Oneshot Solo takes a GitLab ticket labelled `Loop` and ships it as far as an open merge
+request, ready for the team to review and merge. The conductor is plain code and never a
+model, and it has two paths: a **watcher** that queues every labelled ticket, and a
+**worker** that takes them one at a time. For each, it claims the ticket, cuts a fresh
+worktree from your clone, and starts **one** Claude session, the *orchestrator*. The orchestrator does no work itself. It hands
 the ticket, one piece at a time, to agents (reproduce, design, plan, implement, review,
 test in a browser, open the merge request) and passes each report on to the next. The
-conductor then checks the MR, merges it behind a deterministic gate or stops at
-`In Review`, labels the ticket, and leaves a note on it.
+conductor then checks the MR, moves the ticket to `In Review` with a note naming the MR and
+what a reviewer should look at first, and frees the run's app and worktree. Solo never
+merges: merging is the team's call on GitLab.
 
 Nothing leaves the machine but the GitLab work: no Slack, no telemetry board, no Langfuse.
 Each run's status, duration and full transcript stay in `state/runs/<iid>/`, and
 `npm run dashboard` reads them back, with the time and tokens of the orchestrator and of
 every agent it dispatched. Solo is a fork of oneshot, which drives a ticket through sixteen
 fresh per-phase sessions; Solo keeps one session per ticket and the machinery that keeps an
-unattended run honest — watchdogs, guard hooks, the merge gate (see [Lineage](#lineage)).
+unattended run honest — watchdogs, guard hooks, the readiness check (see [Lineage](#lineage)).
 
 ## How a ticket flows
 
 ```
 npm start                                        src/index.ts
-  tick → scan `Loop` → runTicket(iid)            src/ticket/run.ts
+  watcher: tick → scan `Loop` → state/queue/      src/conductor/watcher.ts
+  worker:  queue head → runTicket(iid), awaited   src/conductor/worker.ts, src/ticket/run.ts
     claim · prepare (worktree, .claude, app in background)
     write <artifacts>/<iid>-ticket.md             the ticket, for the agents to read
     session: ONE query()                          src/ticket/session.ts
@@ -30,7 +34,7 @@ npm start                                        src/index.ts
         hooks     = core guards + handoff-guard + in-process callbacks
         plugins   = []   ·   skills = []   ·   strictMcpConfig = true
     record: orchestrator usage + one record per handoff → run.json
-    outcome (result assembled by code) · finish · merge gate
+    outcome (result assembled by code) · finish: hand-off at the open MR
 
 inside the session — the orchestrator's whole job:
 
@@ -80,7 +84,7 @@ started goes into the ledger with its brief, its report and how it ended: `compl
 `failed` when the tool call errored, `interrupted` when the session ended first. A dispatch
 the guard refused never started and is not in it. Conductor code, not the orchestrator,
 assembles the run's result from `cases.json` and `<iid>-result.json`, and holds a finished
-run to that ledger (below, under `merge.mode`).
+run to that ledger (below, under the hand-off).
 
 ## Quick start
 
@@ -122,10 +126,17 @@ says so on every boot.
 
 Instead of a command: `npm run dashboard`, type the ticket number into the box at the top of
 <http://localhost:8787> and press **Run**. The dashboard queues it as `state/queue/<iid>.json`
-and the conductor's next tick (≤ 60 s) runs it exactly as `npm start -- --ticket <iid>` would:
-no `Loop` label needed, the blocked cooldown waived, a run that stopped mid-way resumed from
-its journal. Queued tickets go before the board, oldest first, and wait while a run is live
-or GitLab is unreachable. A number GitLab cannot read leaves the queue with a
+and the worker runs it exactly as `npm start -- --ticket <iid>` would: no `Loop` label
+needed, the blocked cooldown waived, a run that stopped mid-way resumed from its journal.
+
+The queue has two bands, and the board lists it in the order the worker takes it:
+operator requests (the board, the CLI) first, then the tickets the watcher queued for their
+label, each band oldest first. A ticket asked for on the board while the watcher already
+queued it moves to the operator band. The watcher takes a labelled entry out again when its
+ticket stops qualifying (label off, `In Review`, assigned elsewhere), and never touches an
+operator's entry. The worker waits while a run is live, while `state/PAUSE` exists, while
+the subscription is parked, or while GitLab is unreachable; a run that is interrupted
+(shutdown, quota) goes back to the head of its band and resumes. A number GitLab cannot read leaves the queue with a
 `cannot read #<iid>` line in the conductor's log and no run.
 
 The conductor has to be running for anything to happen. The page says whether it is
@@ -209,7 +220,6 @@ may write, so nothing a session does can change the record of what it did.
 | `ONESHOT_SEED_FROM` / `ONESHOT_SEED_LINKS` / `ONESHOT_SEED_COPIES` | the installed clone a worktree borrows from (default `WORK_REPO`), and overrides for `seed` below |
 | `ONESHOT_SUPERPOWERS_PATH` | the plugin dir the two linked skills come from; default read from `~/.claude/plugins/installed_plugins.json` |
 | `ONESHOT_GIT_AUTHOR_NAME` / `_EMAIL` | the session's commit identity, set in its environment |
-| `ONESHOT_MERGE` | `auto` or `manual`, overriding `merge.mode` for this shell |
 | `ONESHOT_OPERATOR` / `ONESHOT_CLAIM_STALE_HOURS` / `ONESHOT_CLAIM_SETTLE_MS` | how the claim note names this desk (default the OS user); how old a claim with no stop note may be and still count (24 h); how long a fresh claim waits for a simultaneous claimant's note before it counts (15000) |
 | `ONESHOT_DASHBOARD_PORT` / `ONESHOT_DASHBOARD_HOST` / `ONESHOT_DASHBOARD_TOKEN` | the dashboard's port (8787), bind address (default loopback) and the Basic-auth password it requires off loopback |
 | `ONESHOT_PEER_STATE_DIRS` | `state/` dirs of other conductors on this machine; their `PAUSE-QUOTA` parks this desk too |
@@ -229,36 +239,44 @@ The app bring-up gets the same allowlisted environment as the session plus `app.
 | `labels` | `entry` (`Loop`), `exit` (`Merged`), `inReview` (`In Review`), `blocked` (`Needs Human`). Each must exist on the project; doctor checks |
 | `preserveLabels` | never touched by a label swap |
 | `branches` | `base` the MR targets, `protected` git-guard refuses to push to, `prefix` of run branches |
-| `merge.mode` | `auto` or `manual`, below |
 | `agents` | the project's own agents: `implement` (the agent per layer), `layers` (which paths belong to which layer) and `review` (each reviewer and the paths that bring it in). Only these and Solo's six can be dispatched |
 | `bugReproduction` | bug-labelled tickets get a reproduction handoff first |
 | `hookPack` | the project's guard pack under `hooks/packs/` |
 | `seed` | `links` symlinked and `copies` copied from the seed into each worktree |
 
-`merge.mode: "auto"` merges only when every gate condition holds:
+A run that finishes with an MR **hands off**: the entry label (and the pickup label) comes
+off, `In Review` goes on, and the note reads `Oneshot Solo is done with this ticket: !N is
+ready for review. Merging it is the team's call on GitLab.`, then the summary, the case
+counts, assumptions, regressions and eval notes, and `Run \`r-…\`, … — complete.` Solo never
+merges and never edits the MR: Draft or not, it is left as the session opened it. The run's
+Django and webpack are stopped, and its worktree removed unless its branch has commits that
+are not on GitLab. The label swap is tried three times; if it still fails, the ticket is
+skipped by the watcher (so it cannot run again into a second MR) and the needs-action alert
+says to fix the labels by hand.
+
+The note lists, under **Look at this before merging**, whatever the readiness check found —
+the conditions the old merge gate checked, now advice for the reviewer that decides
+nothing (the ticket goes to `In Review` either way):
 
 - the orchestrator finished (not blocked), `solo-mr` wrote its result file and it says what
   was left open, and there is an open MR on the run's branch;
 - the MR post-check passed: it targets the base branch, its title has no conventional-commit
-  prefix, its description carries `[closes <issue url>]` (a `Draft:` prefix is stripped
-  first);
+  prefix, its description carries `[closes <issue url>]`;
 - `cases.json` could be read as written (below), at least one case passed and none failed;
 - the ledger bears the run out: it records handoffs; a change that was committed was
   reviewed, by every reviewer the conductor named for the first round; each reviewer's last
   report is findings or its clean line, and any `[BLOCKER]` in it is listed in
   `openFindings`; the last commit was followed by a completed `solo-verify` handoff; and the
   last handoff is `solo-mr`;
-- no review finding was left open (`openFindings` holds what review left open plus anything
-  `solo-mr`'s own checks found broken), and every reported regression is listed in the MR
+- no review finding was left open, and every reported regression is listed in the MR
   description;
 - the merge request's head is the worktree's HEAD, and no tracked file in the worktree has
   uncommitted changes, so what would merge is what was verified;
-- GitLab says the MR can be merged.
+- GitLab does not report `conflict`, `broken_status`, `not_open` or `blocked_status`
+  (waiting on approval, CI or a rebase click is the normal state of an MR under review).
 
-Anything else stops at `In Review` with every reason in the ticket note. `"manual"` never
-merges, and still evaluates all of it: the note reads `merge.mode is manual — auto would
-have merged`, or `merge.mode is manual — auto would refuse: <the reasons>`.
-`config/project.json` carries `"auto"`; `ONESHOT_MERGE` overrides it for one shell.
+A run whose orchestrator finished `blocked`, or that the machinery could not carry, goes to
+`Needs Human` with a stop note instead.
 
 `cases.json` is a top-level JSON array. Each case is an object with a string `id` and a
 string `title`; `solo-verify` adds `verdict`, exactly one of `pass`, `fail`, `blocked`,
@@ -318,7 +336,11 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
   once more and, with the pause still on, finishes `blocked`, so the ticket lands on
   `Needs Human` with that line as the reason. `rm state/PAUSE` lets the conductor claim
   again; it does not restart that run. Swap `Needs Human` back for `Loop` and the ticket
-  carries on from its ledger, the handoff that stopped dispatched again. `PAUSE-QUOTA` (a
+  is run again from scratch. The conductor writes `state/PAUSE` itself, with the reason,
+  when the API refuses a session for a reason that is the machine's or the account's (an
+  outdated Claude Code, a refused login, billing), or after two tickets in a row were
+  blocked by an API error: every ticket would fail the same way. Fix the machine, then
+  `rm state/PAUSE`; the ticket that was running is back at the head of the queue. `PAUSE-QUOTA` (a
   subscription usage limit; clears itself) and `PAUSE-NETWORK` (GitLab unreachable) are
   the conductor's own. With `ONESHOT_PEER_STATE_DIRS` set, another conductor's
   `PAUSE-QUOTA` in one of those directories parks this desk too, read-only: one
@@ -331,27 +353,25 @@ declared, and how to add one. `npm run hooks:verify` runs the offline allow/deny
   ticket whose notes cannot be read is held, not taken. `ONESHOT_OPERATOR` names this desk in
   the note (default: the OS user).
 - **Ctrl-C once** stops claiming, withdraws the session — it ends `aborted`, which is
-  resumable — and waits for the run to wind up. **Ctrl-C again** exits at once; the
+  resumable, and its ticket goes back to the head of the queue — and waits for the run to
+  wind up. **Ctrl-C again** exits at once; the
   journal is left `running` under a dead pid, which the next boot resumes.
 - **`npm start -- --ticket <iid>`** resumes a run that stopped mid-way: same run id,
   worktree and branch, and the same Claude conversation where a session id was recorded.
 - **`Needs Human`** means the run stopped; the ticket note says why ("Oneshot stopped:
-  **…**"). Fix the cause, then swap `Needs Human` back for `Loop` (the new run carries on
-  from the earlier one), or run
+  **…**"). Fix the cause, then swap `Needs Human` back for `Loop` (the new run starts from
+  scratch), or run
   `npm start -- --ticket <iid>`. The scan does not re-claim a blocked ticket within 30
   minutes of stopping; `--ticket` is the operator's say-so and bypasses that wait.
-- **Sending a ticket back.** Swapping `Needs Human` or `In Review` for `Loop` carries on from
-  the earlier run instead of starting over: its artifacts (design, plan, cases, ledger,
-  screenshots) are copied into the new run, its result file as `<iid>-result.prev.json` so
-  it can never be read as the new run's, and its ticket file not at all, because every
-  attempt writes the ticket as it is now. The orchestrator starts from a digest of the
-  ledger, which marks where the earlier run ended. A run that stopped on a handoff's own
-  line (a `verdict: not-reproduced`, a `could not:`) has that handoff dispatched again
-  first; a run that had finished starts again at review. The journal records `continues`,
-  `earlier` and `earlierEntries`. A ticket whose earlier merge request was merged starts
-  fresh.
+- **Sending a ticket back.** Swapping `Needs Human` or `In Review` for `Loop` starts a new
+  run **from scratch**: a fresh branch cut from the base branch (stamped with the run id
+  whenever an earlier run or a branch of the same name exists), empty artifacts, no digest
+  of the earlier run. The earlier run's branch and MR are left as they are. Whatever the
+  ticket's description or comments say about them is background the agents may read, never
+  work they continue. Only the same run, interrupted, resumes where it was.
 - **`npm run reap`** removes worktrees whose MR merged (`--all-done` also takes runs
-  whose MR is still open; `--dry-run` only lists). Every run keeps its worktree until then.
+  whose MR is still open; `--dry-run` only lists). A handed-off run already removed its
+  own; a blocked run keeps its worktree until then, or until its ticket runs again.
 
 ## What it is not
 

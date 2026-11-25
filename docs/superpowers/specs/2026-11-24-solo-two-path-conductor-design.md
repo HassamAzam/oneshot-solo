@@ -308,8 +308,10 @@ today. `npm run drive:sync <iid>` by hand. An aborted run syncs when it later en
 
 Added to the folder (existing entries, keys and names unchanged):
 
-- **`11 Run report.html`** (key `report`): `src/lib/report.ts`'s page for the run, rendered at
-  sync time and uploaded as HTML (not converted: reports run 0.4–9 MB).
+- ~~`11 Run report.html`~~ — **not uploaded** (changed while building, 2026-11-25): the run
+  report carries the session transcripts, and `docs/GDRIVE.md` has kept it and the
+  transcripts off the shared folder since `a7d099a` for that reason. Put back on the
+  operator's word (commit `f04cce8` had it).
 - **`Files/`** subfolder (key `file:<relative path>`): every other file under the artifacts
   dir, recursively, that no numbered entry already covers — e.g. `test-data.json`,
   `timing-before.txt`. Uploaded as-is with a media type from its extension. Skipped:
@@ -343,7 +345,7 @@ Added to the folder (existing entries, keys and names unchanged):
 3. A readiness finding still ends `In Review`, with "Look at this before merging" in the note.
 4. Machine-level API errors pause the worker (`state/PAUSE`) and keep the ticket queued;
    two tickets in a row blocked by an API error pause it too.
-5. `Files/` cap at 100 MB; the run report uploaded as raw HTML.
+5. `Files/` cap at 100 MB. (The run report is not uploaded — see §5.8.)
 6. A ticket-level `invalid_request` stops the run only when it is the orchestrator's own;
    inside an agent it is left to the retry rule.
 7. A hand-off label swap is retried, and a ticket whose swap failed is skipped, not re-run.

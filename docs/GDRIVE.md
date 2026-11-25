@@ -28,12 +28,21 @@ folder's description is the full GitLab issue URL):
 | `07 Result` | `<iid>-result.json` | Google Doc: summary, assumptions, regressions, open findings, eval notes |
 | `08 Handoffs` | `<iid>-handoffs.md` | Google Doc — the orchestrator's ledger: every brief, report and the facts added |
 | `09 Stage evals` | `evals.json` | Google Doc: a line per grading round, the issues under each |
+| `09 Stage evals (raw).json` | `evals.json` | the record as written, every round and issue |
 | `10 Demo — screenshots.pdf` | the `.png`/`.jpg` files in `artifacts/` | PDF: a cover, then one screenshot per page, captioned by its case when the file name opens with the case id (`C1-pass.png`) |
 | `Screenshots/` | the same images | the individual files |
+| `Files/` | every other file in `artifacts/`, subfolders included (test data, timings, recordings) | as-is; dotfiles skipped; a file over 100 MB is named in the README as skipped |
 
-An artifact the run never wrote has no file; the README lists what is there.
+An artifact the run never wrote has no file; the README lists what is there. For a run
+handed off at the open MR it says "!N handed over for review; merging is the team's call"
+and lists, under **Look at this before merging**, what the readiness check found.
 The run report (`report.html`) and the transcripts are not uploaded: they hold
 full session content and stay on the desk.
+
+Every run of a ticket starts from scratch, but they share the folder: a file the new run
+writes again replaces the earlier one in place (Drive keeps the old content as a revision),
+and a file only an earlier run wrote — an old screenshot, an old `Files/` entry — is left
+where it is. A pass never deletes or moves anything.
 
 ## The ticket index
 
@@ -53,7 +62,7 @@ the folder still syncs and a `drive: ticket index not updated` warning is logged
 ## How it updates
 
 Solo has one session per ticket, so the conductor syncs **once, when the run
-ends** (`src/ticket/run.ts`, for a run that finished or blocked; an aborted run
+ends** (`src/ticket/run.ts`, for a run handed off at the open MR or blocked; an aborted run
 is resumable and syncs when it finally ends). `npm run drive:sync -- <iid>`
 does the same pass by hand.
 
