@@ -84,3 +84,37 @@ test('any-assignee pickup is waived only together with a pickup label: without o
   const r = triage([theirs], 'me', null, true);
   assert.deepEqual(r.candidates, []);
 });
+
+const journal = (iid: number, over: Record<string, unknown>) => {
+  ensureRunDirs(iid);
+  writeJournal({ runId: `r-${iid}`, iid, project: 'erp', title: 't', url: 'u', createdAt: 1, status: 'done', pid: 999999, phases: [], ...over } as never);
+};
+
+test('triage skips a ticket whose hand-off labels failed', () => {
+  journal(61, { handedOff: true, handoffLabels: 'failed', stoppedAt: Date.now() });
+  const r = triage([issue(61)], 'me');
+  assert.deepEqual(r.candidates, []);
+  assert.match(r.skipped[0]!.why, /hand-off label swap failed/);
+});
+
+test('triage queues a handed-off ticket whose swap succeeded and was re-labelled', () => {
+  journal(62, { handedOff: true, handoffLabels: 'ok', stoppedAt: Date.now() });
+  assert.deepEqual(triage([issue(62)], 'me').candidates.map((c) => c.iid), [62]);
+});
+
+test('triage holds a fresh block back for the cooldown', () => {
+  journal(63, { status: 'blocked', stoppedAt: Date.now() - 5 * 60_000 });
+  const r = triage([issue(63)], 'me');
+  assert.deepEqual(r.candidates, []);
+  assert.match(r.skipped[0]!.why, /^blocked 5 min ago — queued in 25 min$/);
+});
+
+test('the cannot-tell skips carry hold; a foreign claim does not', async () => {
+  const unknown = triage([issue(64, { assignees: [{ username: 'me' }] })], '');
+  assert.equal(unknown.skipped[0]!.hold, true);
+  const unread = await withoutForeign({ candidates: [issue(65)], skipped: [] }, async () => ({ claim: null, unknown: true }));
+  assert.equal(unread.skipped[0]!.hold, true);
+  const foreign = await withoutForeign({ candidates: [issue(66)], skipped: [] },
+    async () => ({ claim: { runId: 'r-other', at: 1 } as never, unknown: false }));
+  assert.equal(foreign.skipped[0]!.hold, undefined);
+});

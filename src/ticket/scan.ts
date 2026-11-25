@@ -12,10 +12,18 @@ import { issuesWithEntryLabel, type Issue } from '../lib/gitlab.js';
 import { isClaimed, readJournal } from '../lib/journal.js';
 import { isReachable, netState } from '../lib/reachability.js';
 import { log } from '../lib/log.js';
+import { CLAIM_COOLDOWN_MS, decideClaim } from './run.js';
+
+/**
+ * A ticket the scan passed over, and why. `hold` marks "cannot tell yet" — who
+ * this desk is, or whose claim is on the ticket, is unknown this tick — so the
+ * watcher keeps a queued entry for it rather than dropping it.
+ */
+export interface Skip { iid: number; why: string; hold?: true }
 
 export interface WatchResult {
   candidates: Issue[];
-  skipped: Array<{ iid: number; why: string }>;
+  skipped: Skip[];
   held?: string;
 }
 
@@ -53,7 +61,7 @@ export async function scan(): Promise<WatchResult> {
 export function triage(issues: Issue[], me: string = gitlabUsername(), required: string | null = pickupLabel(), anyAssignee: boolean = pickupAnyAssignee()): WatchResult {
   const L = projectConfig().labels;
   const candidates: Issue[] = [];
-  const skipped: Array<{ iid: number; why: string }> = [];
+  const skipped: Skip[] = [];
   const waiveAssignee = anyAssignee && required !== null;
 
   for (const issue of issues) {
@@ -69,7 +77,7 @@ export function triage(issues: Issue[], me: string = gitlabUsername(), required:
       // The account that claims the ticket is the account that will comment,
       // push and merge on it, so an assigned ticket must be assigned to it.
       if (!me) {
-        skipped.push({ iid: issue.iid, why: 'assigned ticket, but GitLab has not yet answered who this desk is (will retry each tick)' });
+        skipped.push({ iid: issue.iid, why: 'assigned ticket, but GitLab has not yet answered who this desk is (will retry each tick)', hold: true });
         continue;
       }
       // A teammate's ticket is not this desk's board at all: dropped silently,
@@ -78,6 +86,19 @@ export function triage(issues: Issue[], me: string = gitlabUsername(), required:
     }
     if (isClaimed(issue.iid)) {
       skipped.push({ iid: issue.iid, why: 'run already in flight' });
+      continue;
+    }
+    const last = readJournal(issue.iid);
+    // Handed off, but the label swap never went through: the entry label still
+    // on it is a leftover, not a request. A fresh run would open a second MR.
+    if (last?.status === 'done' && last.handedOff && last.handoffLabels === 'failed') {
+      skipped.push({ iid: issue.iid, why: 'hand-off label swap failed — fix the labels on GitLab' });
+      continue;
+    }
+    // A block re-labelled before the cooldown: the claim would only refuse it.
+    if (last?.status === 'blocked' && decideClaim(last) === 'refuse') {
+      const ago = Date.now() - (last.stoppedAt ?? 0);
+      skipped.push({ iid: issue.iid, why: `blocked ${Math.round(ago / 60_000)} min ago — queued in ${Math.ceil((CLAIM_COOLDOWN_MS - ago) / 60_000)} min` });
       continue;
     }
     candidates.push(issue);
@@ -100,7 +121,7 @@ export async function withoutForeign(r: WatchResult, lookup: OwnerLookup): Promi
   const skipped = [...r.skipped];
   for (const issue of r.candidates) {
     const owner = await lookup(issue.iid, readJournal(issue.iid)?.runId ?? null);
-    if (owner.unknown) skipped.push({ iid: issue.iid, why: 'claims unreadable — GitLab did not answer' });
+    if (owner.unknown) skipped.push({ iid: issue.iid, why: 'claims unreadable — GitLab did not answer', hold: true });
     else if (owner.claim) skipped.push({ iid: issue.iid, why: `claimed by run ${owner.claim.runId} (another conductor)` });
     else candidates.push(issue);
   }

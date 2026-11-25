@@ -137,6 +137,14 @@ export interface RunJournal {
   blockedWhy?: string;
   /** When the run reached its terminal status, whatever that status was. */
   stoppedAt?: number;
+  /** The run ended at the open MR, handed to the team (src/ticket/finish.ts). Solo never merges. */
+  handedOff?: boolean;
+  /** Whether the hand-off's label swap (entry off, In Review on) went through; 'failed' keeps the watcher off the ticket. */
+  handoffLabels?: 'ok' | 'failed';
+  /** What the readiness check found at the hand-off — said in the note under "Look at this before merging". */
+  handoffFindings?: string[];
+  /** Set when the run was blocked because the API refused the session (src/ticket/session.ts classifyApiError). */
+  stoppedBy?: 'api-error';
   /** A comeback: the run id of the earlier run of this ticket that this run carries on from. */
   continues?: string;
   /** A comeback: how the earlier run ended — its blocked reason, or `finished`. */
