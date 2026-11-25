@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import './test-project-env.js';
 import { issuesWithEntryLabel } from './gitlab.js';
 
+// The token is resolved per request (readToken). A desk's own, from a .env this
+// checkout may not have, must not decide whether the paging logic passes.
+process.env.ONESHOT_GITLAB_TOKEN = 'test-token';
+
 const PAGE = 100;
 const page = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ iid: from + i, title: `t${from + i}`, labels: ['Loop'], assignees: [], state: 'opened' }));
 
