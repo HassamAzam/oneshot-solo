@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { MergeRequest } from '../lib/gitlab.js';
 import { renderEntry, type LedgerEntry } from './handoffs.js';
-import { mergeGate } from './merge.js';
+import { readiness } from './merge.js';
 import {
   CASES_NOT_A_LIST, NO_HANDOFF_ON_RECORD, NO_RESULT_FILE, NO_REVIEW_ON_RECORD, UNKNOWN_OPEN_FINDINGS, UNKNOWN_REGRESSIONS, assembleResult,
   ledgerProblems, malformedCases, parseResultFile, readCaseFile, readCases, unreadableVerdicts,
@@ -128,8 +128,8 @@ test('a failing case is never read as skipped or dropped: capitals, an unknown w
     '1 case(s) in cases.json are malformed (no id or no title)',
     '1 case(s) carry a verdict that is not pass, fail, blocked or skipped: TC3',
   ]);
-  assert.equal(mergeGate(a.result, OPEN_MR, a.problems, 'auto').merge, false);
-  assert.match(mergeGate(a.result, OPEN_MR, [], 'auto').why, /3 case\(s\) failed: TC2, 4, TC5/);
+  assert.notDeepEqual(readiness(a.result, OPEN_MR, a.problems), []);
+  assert.match(readiness(a.result, OPEN_MR, []).join('; '), /3 case\(s\) failed: TC2, 4, TC5/);
 });
 
 test('a cases file that is not a list of cases is a problem; a missing one is not', () => {
@@ -140,7 +140,7 @@ test('a cases file that is not a list of cases is a problem; a missing one is no
   const none = assembleResult(run({ '7-result.json': CLEAN_RESULT }), 7, { outcome: 'finished' });
   assert.deepEqual(none.result.cases, []);
   assert.deepEqual(none.problems, []);
-  assert.equal(mergeGate(none.result, OPEN_MR, none.problems, 'auto').why, 'no case recorded a pass');
+  assert.equal(readiness(none.result, OPEN_MR, none.problems).join('; '), 'no case recorded a pass');
 });
 
 test('malformed entries are counted, and every one that is an object is kept', () => {
@@ -173,7 +173,7 @@ test('a verdict is read trimmed and lower-cased; any other present verdict is na
 test('a clean cases file reports nothing, and a blocked run reports nothing whatever its cases file holds', () => {
   const clean = finished([{ id: 'TC1', title: 'happy', verdict: 'pass', note: 'ok' }, { id: 'TC2', title: 'edge', verdict: 'blocked', note: 'pre-existing: flake' }, { id: 'TC3', title: 'later' }]);
   assert.deepEqual(clean.problems, []);
-  assert.equal(mergeGate(clean.result, OPEN_MR, clean.problems, 'auto').merge, true);
+  assert.deepEqual(readiness(clean.result, OPEN_MR, clean.problems), []);
   for (const list of ['not json', JSON.stringify(['TC1', { id: 'TC2', title: 'b', verdict: 'FAILED' }])]) {
     const blocked = assembleResult(dir({ 'cases.json': list }), 7, { outcome: 'blocked', reason: 'stuck' });
     assert.deepEqual(blocked.problems, []);
@@ -208,7 +208,7 @@ test('no handoff on record: the one problem, and no other check runs', () => {
   assert.equal(NO_HANDOFF_ON_RECORD, "the ledger records no handoff — the run's review and verification cannot be confirmed");
   const noLedger = assembleResult(dir({ 'cases.json': JSON.stringify([{ id: 'TC1', title: 'happy', verdict: 'pass' }]), '7-result.json': CLEAN_RESULT }), 7, { outcome: 'finished' });
   assert.deepEqual(noLedger.problems, [NO_HANDOFF_ON_RECORD]);
-  assert.equal(mergeGate(noLedger.result, OPEN_MR, noLedger.problems, 'auto').merge, false);
+  assert.notDeepEqual(readiness(noLedger.result, OPEN_MR, noLedger.problems), []);
   const emptyLedger = assembleResult(dir({ '7-handoffs.md': '', '7-result.json': CLEAN_RESULT }), 7, { outcome: 'finished' });
   assert.deepEqual(emptyLedger.problems, [NO_HANDOFF_ON_RECORD]);
   assert.deepEqual(assembleResult(dir({}), 7, { outcome: 'blocked', reason: 'stuck' }).problems, [], 'a blocked run is not held to its ledger');
@@ -296,13 +296,13 @@ test('assembleResult holds a finished run to its ledger with the result file\'s 
     '7-result.json': JSON.stringify({ summary: 's', openFindings: open, regressions: [] }) }), 7, { outcome: 'finished' }, cfg);
   const silent = assembled([]);
   assert.deepEqual(silent.problems, [`backend-reviewer-agent's last review holds a [BLOCKER] the result file does not list as open: ${BLOCKER}`]);
-  assert.equal(mergeGate(silent.result, OPEN_MR, silent.problems, 'auto').merge, false);
+  assert.notDeepEqual(readiness(silent.result, OPEN_MR, silent.problems), []);
   const said = assembled([`Left open: ${BLOCKER}`]);
   assert.deepEqual(said.problems, []);
-  assert.match(mergeGate(said.result, OPEN_MR, said.problems, 'auto').why, /^review finding\(s\) left open/);
+  assert.match(readiness(said.result, OPEN_MR, said.problems).join('; '), /^review finding\(s\) left open/);
   const skipped = assembleResult(dir({ '7-handoffs.md': ledger(design, plan, commit('aaa1111', 'step 1: add the field'), cases, verify, mr), 'cases.json': passing, '7-result.json': CLEAN_RESULT }), 7, { outcome: 'finished' }, cfg);
   assert.deepEqual(skipped.problems, [NO_REVIEW_ON_RECORD, 'backend-reviewer-agent was named for review and never ran', 'spec-conformance-agent was named for review and never ran']);
-  assert.equal(mergeGate(skipped.result, OPEN_MR, skipped.problems, 'auto').merge, false);
+  assert.notDeepEqual(readiness(skipped.result, OPEN_MR, skipped.problems), []);
 });
 
 test('parseResultFile reads evalNotes as an optional string list and ignores a wrong-typed one', async () => {

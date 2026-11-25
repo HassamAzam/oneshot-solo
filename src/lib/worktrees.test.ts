@@ -6,7 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { detachTrackedClaude, seedWorktree } from './worktrees.js';
+import { detachTrackedClaude, seedWorktree, unpushedCommits } from './worktrees.js';
 import { assertComposed, ensureClaudeDir } from './claudedir.js';
 import { SKILLS_ROOT } from './config.js';
 
@@ -226,4 +226,24 @@ test('assertComposed reports a worktree with no composed skills at all', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('unpushedCommits counts commits not on origin; -1 when git cannot tell', () => {
+  const origin = mkdtempSync(join(tmpdir(), 'oneshot-origin-'));
+  git(['init', '-q', '--bare', '-b', 'dev'], origin);
+  const wt = mkdtempSync(join(tmpdir(), 'oneshot-wt-'));
+  git(['init', '-q', '-b', 'dev'], wt);
+  git(['config', 'user.email', 'test@example.com'], wt);
+  git(['config', 'user.name', 'Test'], wt);
+  git(['remote', 'add', 'origin', origin], wt);
+  writeFileSync(join(wt, 'a.txt'), '1'); git(['add', '.'], wt); git(['commit', '-q', '-m', 'one'], wt);
+  assert.equal(unpushedCommits(wt), 1);
+  git(['push', '-q', 'origin', 'dev'], wt);
+  assert.equal(unpushedCommits(wt), 0);
+  // A tracked file the harness rewrote is not a commit: still nothing unpushed.
+  writeFileSync(join(wt, 'a.txt'), 'patched port');
+  assert.equal(unpushedCommits(wt), 0);
+  const notRepo = mkdtempSync(join(tmpdir(), 'oneshot-none-'));
+  assert.equal(unpushedCommits(notRepo), -1);
+  for (const d of [origin, wt, notRepo]) rmSync(d, { recursive: true, force: true });
 });

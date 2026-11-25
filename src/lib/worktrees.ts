@@ -382,6 +382,21 @@ export function branchExists(branch: string): boolean {
   try { git(['ls-remote', '--exit-code', '--heads', 'origin', branch]); return true; } catch { return false; }
 }
 
+/**
+ * How many commits on the worktree's HEAD are on no remote branch of origin —
+ * work that would be lost with the worktree. Uncommitted changes are not
+ * counted: the harness rewrites tracked config files with the leased ports, so
+ * every worktree is dirty, and the session commits its work. -1 when git
+ * cannot tell, which callers treat as "keep it".
+ */
+export function unpushedCommits(worktree: string): number {
+  try {
+    return Number(git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'], worktree).trim());
+  } catch {
+    return -1;
+  }
+}
+
 /** Remove the worktree. The BRANCH is deliberately left alone — it is pushed work. */
 export function reapWorktree(worktree: string, runId: string): void {
   if (!existsSync(worktree)) return;

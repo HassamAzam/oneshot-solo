@@ -24,7 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  BASE_ENV, ROOT, SKILLS_ROOT, STATE, WORK_REPO, WT_ROOT, auditAuth, envOr, mergeMode, pathSources, projectConfig,
+  BASE_ENV, ROOT, SKILLS_ROOT, STATE, WORK_REPO, WT_ROOT, auditAuth, envOr, pathSources, projectConfig,
   repoIdentity, requiredLabels, runDir, seedCopies, seedFrom, seedLinks, sessionCaps, sessionModel, superpowersPath,
   type ProjectConfig,
 } from '../src/lib/config.js';
@@ -559,10 +559,7 @@ async function main(): Promise<void> {
     cfg = projectConfig();
     pass('config/project.json', `labels "${cfg.labels.entry}" in -> "${cfg.labels.exit}" / "${cfg.labels.inReview}" / `
       + `"${cfg.labels.blocked}"; base ${cfg.branches.base}; hook pack ${cfg.hookPack ?? 'none'}`);
-    const mode = mergeMode();
-    pass(`merge ${mode}`, mode === 'auto'
-      ? 'the conductor merges when the gate passes (`Loop` is the consent)'
-      : `runs stop at the MR, labelled "${cfg.labels.inReview}"; the ticket note says what auto would have done`);
+    pass('hand-off', `runs stop at the open MR, labelled "${cfg.labels.inReview}"; the team merges on GitLab`);
   } catch (err) {
     fail('config/project.json does not load', (err as Error).message);
   }

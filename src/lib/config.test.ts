@@ -8,10 +8,9 @@ import './test-project-env.js';
 test('projectConfig parses the Solo shape and nothing else', async () => {
   const { projectConfig } = await import('./config.js');
   const cfg = projectConfig();
-  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'branches', 'bugReproduction', 'hookPack', 'labels', 'merge', 'preserveLabels', 'seed']);
+  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'branches', 'bugReproduction', 'hookPack', 'labels', 'preserveLabels', 'seed']);
   assert.equal(cfg.labels.entry, 'Loop');
   assert.equal(cfg.labels.inReview, 'In Review');
-  assert.equal(cfg.merge.mode, 'auto');
   assert.deepEqual(cfg.seed.links, ['venv', 'node_modules', 'staticfiles']);
 });
 
@@ -69,15 +68,6 @@ test('BASE_ENV never forwards an API key and always pins ONESHOT_HOME', async ()
   assert.equal(BASE_ENV.ANTHROPIC_API_KEY, undefined);
   assert.equal(BASE_ENV.ONESHOT_HOME, ROOT);
   assert.equal(BASE_ENV.CLAUDE_CODE_DISABLE_1M_CONTEXT, '1');
-});
-
-test('mergeMode reads project.json and ONESHOT_MERGE overrides it', async () => {
-  const { mergeMode } = await import('./config.js');
-  delete process.env.ONESHOT_MERGE;
-  assert.equal(mergeMode(), 'auto');
-  process.env.ONESHOT_MERGE = 'manual';
-  assert.equal(mergeMode(), 'manual');
-  delete process.env.ONESHOT_MERGE;
 });
 
 test('stage agents default to opus; ONESHOT_STAGE_MODEL overrides', async () => {

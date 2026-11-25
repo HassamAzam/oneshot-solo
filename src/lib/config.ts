@@ -71,7 +71,6 @@ export interface ProjectConfig {
   labels: { entry: string; exit: string; inReview: string; blocked: string };
   preserveLabels: string[];
   branches: { base: string; protected: string[]; prefix: string };
-  merge: { mode: 'auto' | 'manual' };
   bugReproduction: boolean;
   hookPack?: string;
   agents: AgentsConfig;
@@ -137,7 +136,6 @@ export function projectConfig(): ProjectConfig {
   }
   const agents = agentsConfig(raw.agents);
   const branches = raw.branches as Record<string, unknown>;
-  const merge = (raw.merge as { mode?: string } | undefined) ?? {};
   const seed = (raw.seed as { links?: string[]; copies?: string[] } | undefined) ?? {};
   projectCache = {
     labels: { entry: entryLabel(labels.entry!), exit: labels.exit!, inReview: labels.inReview!, blocked: labels.blocked! },
@@ -147,7 +145,6 @@ export function projectConfig(): ProjectConfig {
       protected: (branches?.protected as string[] | undefined) ?? ['dev', 'master', 'main'],
       prefix: String(branches?.prefix ?? 'oneshot'),
     },
-    merge: { mode: merge.mode === 'manual' ? 'manual' : 'auto' },
     bugReproduction: raw.bugReproduction !== false,
     hookPack: typeof raw.hookPack === 'string' && raw.hookPack ? raw.hookPack : undefined,
     agents,
@@ -162,8 +159,8 @@ export interface RequiredLabel { name: string; why: string }
 export function requiredLabels(cfg: ProjectConfig = projectConfig()): RequiredLabel[] {
   const labels: RequiredLabel[] = [
     { name: cfg.labels.entry, why: 'the scan picks up tickets carrying it' },
-    { name: cfg.labels.exit, why: 'applied when the MR is merged' },
-    { name: cfg.labels.inReview, why: 'applied when the MR is open but not merged' },
+    { name: cfg.labels.exit, why: 'set by the team once the MR is merged; a ticket carrying it is not picked up' },
+    { name: cfg.labels.inReview, why: 'applied when a run hands its open MR to the team' },
     { name: cfg.labels.blocked, why: 'applied when a run stops and needs a person' },
   ];
   const pickup = pickupLabel();
@@ -192,13 +189,6 @@ export function pickupLabel(): string | null {
  */
 export function pickupAnyAssignee(): boolean {
   return ['1', 'true', 'yes'].includes(envOr('ONESHOT_PICKUP_ANY_ASSIGNEE').trim().toLowerCase());
-}
-
-/** project.json `merge.mode`, unless ONESHOT_MERGE says `auto` or `manual`. */
-export function mergeMode(): 'auto' | 'manual' {
-  const o = envOr('ONESHOT_MERGE', '').trim().toLowerCase();
-  if (o === 'auto' || o === 'manual') return o;
-  return projectConfig().merge.mode;
 }
 
 /**

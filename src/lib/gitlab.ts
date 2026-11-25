@@ -646,51 +646,6 @@ export function findMergeRequests(q: {
   );
 }
 
-/**
- * Merge one merge request.
- *
- * `sha` is optional to GitLab and mandatory here: it pins the merge to the head
- * this caller actually evaluated, so a branch that moved under us fails loudly
- * with a 409 instead of quietly merging code nobody looked at.
- *
- * `merge_when_pipeline_succeeds` is deliberately not exposed. It returns 200
- * immediately with the MR still open, which would let the pipeline report a
- * merge that has not happened and deploy a base branch without the change in it.
- */
-export async function acceptMergeRequest(mrIid: number, opts: {
-  sha: string;
-  squash: boolean;
-  removeSourceBranch?: boolean;
-  mergeCommitMessage?: string;
-  squashCommitMessage?: string;
-}): Promise<GitlabResult<MergeRequest>> {
-  if (DRY_RUN) {
-    log.warn(`[dry-run] would merge !${mrIid}`, { sha: opts.sha.slice(0, 8), squash: opts.squash });
-    return { ok: true, kind: 'ok', status: 200, data: null };
-  }
-  return call<MergeRequest>('PUT', `/projects/${projectId()}/merge_requests/${mrIid}/merge`, {
-    sha: opts.sha,
-    squash: opts.squash,
-    should_remove_source_branch: opts.removeSourceBranch === true,
-    ...(opts.mergeCommitMessage ? { merge_commit_message: opts.mergeCommitMessage } : {}),
-    ...(opts.squashCommitMessage ? { squash_commit_message: opts.squashCommitMessage } : {}),
-  });
-}
-
-/** Returns 202 and rebases asynchronously — poll rebase_in_progress, never re-issue. */
-export async function rebaseMergeRequest(
-  mrIid: number, skipCi = false,
-): Promise<GitlabResult<{ rebase_in_progress: boolean }>> {
-  if (DRY_RUN) {
-    log.warn(`[dry-run] would rebase !${mrIid}`);
-    return { ok: true, kind: 'ok', status: 202, data: null };
-  }
-  return call<{ rebase_in_progress: boolean }>(
-    'PUT',
-    `/projects/${projectId()}/merge_requests/${mrIid}/rebase${skipCi ? '?skip_ci=true' : ''}`,
-  );
-}
-
 export async function createMergeRequest(opts: {
   sourceBranch: string;
   targetBranch: string;
@@ -743,38 +698,6 @@ export async function addMergeRequestNote(
   return call<{ id: number }>(
     'POST', `/projects/${projectId()}/merge_requests/${mrIid}/notes`, { body },
   );
-}
-
-/**
- * Why a merge write was refused, at the resolution a caller can act on.
- *
- * A sibling of classify() rather than an extension of FailKind: the
- * reachability breaker decides "is the VPN down" from `network`/`server`, so a
- * merge-specific kind leaking into FailKind would let a refused merge trip the
- * network breaker. And classify() calls 405, 406, 409 and 422 all `client`,
- * which is the one distinction that matters here — "your sha is stale, re-read
- * and retry" and "this thing has conflicts" demand opposite responses.
- */
-export type MergeRefusal =
-  | 'sha-stale'
-  | 'not-mergeable'
-  | 'squash-policy'
-  | 'rebase-running'
-  | 'duplicate-mr'
-  | 'auth'
-  | 'network'
-  | 'other';
-
-export function mergeRefusal(res: GitlabResult<unknown>): MergeRefusal {
-  if (res.kind === 'auth') return 'auth';
-  if (res.kind === 'network' || res.kind === 'server') return 'network';
-  const body = (res.error ?? '').toLowerCase();
-  if (res.status === 409 && /already exists/.test(body)) return 'duplicate-mr';
-  if (res.status === 409 && /rebase/.test(body)) return 'rebase-running';
-  if (res.status === 409) return 'sha-stale';
-  if (res.status === 422 && /squash/.test(body)) return 'squash-policy';
-  if (res.status === 405 || res.status === 406) return 'not-mergeable';
-  return 'other';
 }
 
 function remember(res: GitlabResult<{ id: number }>): void {

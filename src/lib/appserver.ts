@@ -14,11 +14,12 @@
  * or waits for the bring-up already in flight. That is the whole handshake: no promise is
  * held, no state is kept in this process, and a conductor restart loses nothing.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { BASE_ENV, DRY_RUN, ROOT, projectSessionEnv } from './config.js';
 import { log } from './log.js';
+import { reapPortServer } from './worktrees.js';
 
 const APP_SCRIPT = join(ROOT, 'scripts', 'app.cjs');
 
@@ -92,4 +93,33 @@ export function startRunApp(opts: {
       `(pid ${pid}; state/apps/run-${opts.iid}.log)`);
   }
   return pid;
+}
+
+/** The webpack port is always the Django port + 1000 (scripts/app.cjs, the harness convention). */
+export const WEBPACK_OFFSET = 1000;
+
+function runAppCjs(args: string[]): void {
+  spawnSync(process.execPath, args, { cwd: ROOT, stdio: 'ignore', timeout: 30_000, env: { ...BASE_ENV, ...projectSessionEnv() } });
+}
+
+/**
+ * Stop the run's app: `app.cjs down --worktree` kills its Django and its webpack
+ * (both process groups) and clears the registry entry; then whatever still
+ * listens on the Django port or the webpack port (+1000) is reaped, for
+ * anything `down` did not find. Every ending calls this — a leftover webpack
+ * would otherwise outlive the run and serve the next one stale code. Never
+ * throws: a run's ending does not fail over its app.
+ */
+export function stopRunApp(worktree: string | undefined, port: number | undefined, run: (args: string[]) => void = runAppCjs): void {
+  if (worktree) {
+    try {
+      run([join(ROOT, 'scripts', 'app.cjs'), 'down', '--worktree', worktree]);
+    } catch (err) {
+      log.warn(`app        could not stop the app for ${worktree}`, { error: (err as Error).message.slice(0, 160) });
+    }
+  }
+  if (port) {
+    reapPortServer(port);
+    reapPortServer(port + WEBPACK_OFFSET);
+  }
 }
